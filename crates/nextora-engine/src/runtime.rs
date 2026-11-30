@@ -430,7 +430,7 @@ impl RuntimeModel {
                 let model = Model::load_with_executor(source.clone(), context, executor.clone())?;
                 // Dense Qwen3.5 checkpoints can exceed VRAM; keep their matrix
                 // cache bounded instead of pinning every tensor (including MTP).
-                if source.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("qwen35") {
+                if source.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("qwen35") && source.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("minicpm5_moe") {
                     executor.pin_dense_with_progress(&source, &uploaded)?;
                 }
                 Execution::Hybrid { model, executor }
