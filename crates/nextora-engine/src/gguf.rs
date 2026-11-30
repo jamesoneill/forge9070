@@ -593,6 +593,20 @@ impl Gguf {
         self.mappings.iter().map(|m| m.len()).sum()
     }
 
+    /// Hash the exact mapped shards, not just their headers. Expensive; explicit
+    /// audit only, never run during catalogue scans.
+    pub fn shard_sha256(&self) -> Result<Vec<(String, String)>> {
+        use sha2::{Digest, Sha256};
+        ensure!(!self.headers_only(), "hashing requires complete local weights");
+        self.paths.iter().zip(&self.mappings).map(|(path, mapping)| {
+            let name = path.file_name().context("GGUF shard filename missing")?
+                .to_string_lossy().into_owned();
+            let mut hash = Sha256::new();
+            for chunk in mapping.chunks(1024 * 1024) { hash.update(chunk); }
+            Ok((name, format!("{:x}", hash.finalize())))
+        }).collect()
+    }
+
     pub fn tensor_bytes(&self) -> usize {
         // Parsed::read checked disjoint in-file ranges, so their sum fits usize.
         self.tensors.values().map(|t| t.byte_len).sum()
@@ -783,8 +797,11 @@ fn split_integer(meta: &BTreeMap<String, Value>, name: &str, default: usize) -> 
 }
 
 fn map_file(path: &Path) -> Result<(Arc<Mmap>, Parsed, expert_io::Source)> {
+    ensure!(std::fs::metadata(path)?.is_file(), "GGUF must be a regular file");
     let file = File::open(path).with_context(|| format!("open GGUF {}", path.display()))?;
-    let len = file.metadata().context("read model metadata")?.len();
+    let metadata = file.metadata().context("read model metadata")?;
+    ensure!(metadata.is_file(), "GGUF must be a regular file");
+    let len = metadata.len();
     ensure!(
         (24..=isize::MAX as u64).contains(&len),
         "GGUF file is truncated or exceeds address space"
@@ -1029,6 +1046,26 @@ impl Parsed {
                 pair[1].2
             );
         }
+        // Strict canonical storage policy: no undeclared payload before,
+        // between or after tensors. Remote headers can establish gap sizes;
+        // local reads additionally check the actual padding bytes.
+        let check_padding = |start: usize, end: usize| -> Result<()> {
+            ensure!(start <= end && end - start < alignment,
+                "GGUF contains undeclared data outside tensor ranges");
+            if start < bytes.len() {
+                ensure!(bytes[start..end.min(bytes.len())].iter().all(|b| *b == 0),
+                    "GGUF contains nonzero undeclared padding");
+            }
+            Ok(())
+        };
+        let header_end = data_offset.min(file_size);
+        check_padding(reader.cursor, header_end)?;
+        let mut last_end = header_end;
+        for &(start, end, _) in &ranges {
+            check_padding(last_end, start)?;
+            last_end = end;
+        }
+        check_padding(last_end, file_size)?;
         Ok(Self {
             version,
             meta,
@@ -1268,6 +1305,28 @@ mod tests {
         assert!(tensor.expert(2).is_err());
         assert!(expert.row(3).is_err());
         assert!(expert.matvec(&[1.0]).is_err());
+    }
+
+    #[test]
+    fn undeclared_payload_and_nonzero_padding_are_rejected() {
+        let base = fixture(&[], &[("w", &[2], 0, 0)], &[0; 8]);
+        let mut zero_padding = base.clone();
+        zero_padding.extend([0; 24]);
+        assert!(Parsed::read(&zero_padding).is_ok());
+        let mut nonzero = base.clone();
+        nonzero.push(0x4d);
+        assert!(Parsed::read(&nonzero).is_err());
+        let mut excessive = base.clone();
+        excessive.extend([0; 32]);
+        assert!(Parsed::read(&excessive).is_err());
+        let parsed = Parsed::read(&base).unwrap();
+        assert!(RemoteHeader::parse("x.gguf", &base[..parsed.data_offset], excessive.len() as u64).is_err());
+        let gap = fixture(&[], &[("a", &[2], 0, 0), ("b", &[2], 0, 64)], &[0; 72]);
+        assert!(Parsed::read(&gap).is_err());
+        let mut canonical = fixture(&[], &[("a", &[2], 0, 0), ("b", &[2], 0, 32)], &[0; 40]);
+        let parsed = Parsed::read(&canonical).unwrap();
+        canonical[parsed.data_offset + 8] = 1;
+        assert!(Parsed::read(&canonical).is_err());
     }
 
     #[test]
