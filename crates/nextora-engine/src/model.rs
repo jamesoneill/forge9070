@@ -10,7 +10,8 @@
 //! normalization vectors are expanded at load. Each request owns its KV state and
 //! reusable scratch buffers. Qwen3.8 text execution is implemented in qwen38.rs.
 //! An explicit executor may accelerate matrix projections; sequence/nonlinear
-//! operations here remain on the host. Speculative decoding is not implemented.
+//! operations here remain on the host. Ordinary attention models expose bounded
+//! verification and KV rollback for experimental greedy speculative decoding.
 
 use crate::gguf::{Gguf, Tensor, Value};
 use crate::math;
@@ -437,6 +438,12 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
     ] {
         if minicpm && matches!(suffix, "leading_dense_block_count" | "expert_shared_count") { continue; }
         let key = format!("{arch}.{suffix}");
+        // The generic upstream converter writes one group even for ordinary
+        // ungrouped MiniCPM5 routing. Values above one require a different router.
+        if minicpm && matches!(suffix, "expert_group_count" | "expert_group_used_count") {
+            ensure!(optional_integer(g, &key, 0)? <= 1, "grouped MiniCPM5 routing is unsupported: {key}");
+            continue;
+        }
         ensure!(
             optional_integer(g, &key, 0)? == 0,
             "independent Forge CPU engine does not support {key}; use the explicit reference engine for this variant"
@@ -469,6 +476,8 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
             "independent Forge CPU engine does not support custom {suffix}"
         );
     }
+    let logit_scale = optional_float(g, &format!("{arch}.logit_scale"), 1.0)?;
+    ensure!(logit_scale == 0.0 || logit_scale == 1.0, "custom language-model logit scale is unsupported");
     let router_function = optional_integer(g, &format!("{arch}.expert_gating_func"), 0)?;
     ensure!(
         if minicpm { matches!(router_function, 0 | 2) } else { router_function <= 1 },
@@ -637,7 +646,7 @@ impl Model {
                 (1..=65536).contains(&expert_count)
                     && experts_per_token > 0
                     && experts_per_token <= expert_count,
-                "qwen3moe requires a positive expert count and 1..=expert_count selected experts"
+                "MoE requires a positive expert count and 1..=expert_count selected experts"
             );
             ensure!(
                 (1..=1_048_576).contains(&expert_feed_forward_length),
@@ -652,6 +661,11 @@ impl Model {
                 (1..=1_048_576).contains(&feed_forward_length),
                 "invalid dense feed-forward width"
             );
+        }
+        if minicpm {
+            for suffix in ["expert_weights_norm", "expert_weights_scale"] {
+                ensure!(source.meta.contains_key(&key(suffix)), "MiniCPM5 requires {}", key(suffix));
+            }
         }
         let normalize_expert_weights = optional_bool(&source, &key("expert_weights_norm"), true)?;
         let stored_scale = optional_float(&source, &key("expert_weights_scale"), 0.0)?;
@@ -932,6 +946,44 @@ impl Model {
         result
     }
 
+    /// Truncate ordinary initialized KV state to an already executed prefix.
+    pub(crate) fn rewind_speculative(&self, sequence: &mut Sequence, position: usize) -> Result<()> {
+        ensure!(Arc::ptr_eq(&self.owner, &sequence.owner), "sequence belongs to a different loaded model");
+        ensure!(matches!(self.config.architecture.as_str(), "qwen3" | "qwen3moe"), "speculative KV rollback supports ordinary Qwen3 and Qwen3 MoE");
+        ensure!(position <= sequence.position, "speculative rollback cannot advance the sequence");
+        sequence.rewind(position); Ok(())
+    }
+
+    /// Serial reference: each row is the output after its corresponding token.
+    pub(crate) fn verify_tokens(&self, sequence: &mut Sequence, tokens: &[u32], outputs: &mut Vec<Step>) -> Result<()> {
+        ensure!(matches!(self.config.architecture.as_str(), "qwen3" | "qwen3moe"), "speculative verification supports ordinary Qwen3 and Qwen3 MoE");
+        crate::speculative::check_block_size(tokens.len(), self.vocab_size(), self.config.embedding_length)?;
+        self.validate_tokens(sequence, tokens)?;
+        let start = sequence.position; outputs.resize_with(tokens.len(), Step::default);
+        for (&token, output) in tokens.iter().zip(outputs.iter_mut()) {
+            if let Err(error) = self.step_into(sequence, token, output) {
+                sequence.rewind(start); outputs.clear(); return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Config tap i is upstream hidden_states[i+1]: the post-block residual,
+    /// before final normalization. Prompt ingestion can omit the output head.
+    pub(crate) fn step_with_taps(&self, sequence: &mut Sequence, token: u32, layers: &[usize],
+        project_output: bool, admit_experts: bool, out: &mut Step, taps: &mut Vec<f32>) -> Result<()> {
+        ensure!(self.config.architecture == "qwen3", "DSpark target taps require dense ordinary Qwen3");
+        ensure!(!layers.is_empty() && layers.len() <= 16 && layers.iter().all(|i| *i < self.config.block_count)
+            && layers.windows(2).all(|ids| ids[0] < ids[1]), "target tap layers must be strictly increasing valid block indices (maximum 16)");
+        self.validate_tokens(sequence, &[token])?;
+        let width = layers.len().checked_mul(self.config.embedding_length).context("target tap width overflow")?;
+        taps.clear(); taps.try_reserve_exact(width).context("allocate target tap row")?;
+        let start = sequence.position;
+        let result = self.forward_token_with_taps(sequence, token, admit_experts, layers, taps)
+            .and_then(|()| if project_output { self.project(sequence, out) } else { Ok(()) });
+        if result.is_err() { sequence.rewind(start); taps.clear(); } result
+    }
+
     /// Process a prompt without projecting every intermediate token to the full
     /// vocabulary. All token IDs and the complete context budget are checked first.
     pub fn prefill(&self, sequence: &mut Sequence, tokens: &[u32]) -> Result<Step> {
@@ -1000,6 +1052,10 @@ impl Model {
         token: u32,
         admit_experts: bool,
     ) -> Result<()> {
+        self.forward_token_with_taps(sequence, token, admit_experts, &[], &mut Vec::new())
+    }
+    fn forward_token_with_taps(&self, sequence: &mut Sequence, token: u32, admit_experts: bool,
+        tap_layers: &[usize], taps: &mut Vec<f32>) -> Result<()> {
         let c = &self.config;
         // Reserve only the next initialized row; an oversized requested context
         // does not eagerly allocate every possible request's entire KV capacity.
@@ -1022,7 +1078,7 @@ impl Model {
             &mut s.rope_cos,
             &mut s.rope_sin,
         )?;
-        for (layer, kv) in self.layers.iter().zip(sequence.layers.iter_mut()) {
+        for (index, (layer, kv)) in self.layers.iter().zip(sequence.layers.iter_mut()).enumerate() {
             math::rms_norm(
                 &s.residual,
                 &layer.attention_norm,
@@ -1146,6 +1202,7 @@ impl Model {
                 }
             }
             math::residual_add(&mut s.residual, &s.projected)?;
+            if !tap_layers.is_empty() && tap_layers.binary_search(&index).is_ok() { taps.extend_from_slice(&s.residual); }
         }
         sequence.position += 1;
         Ok(())
@@ -1513,5 +1570,135 @@ mod tests {
         assert!(m.prefill(&mut state, &[8, 9, 10]).is_err());
         assert_eq!(state.position(), 1);
         assert_eq!(state.kv(0).unwrap().0, prefix);
+    }
+}
+
+#[cfg(test)]
+mod minicpm5_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-minicpm5.gguf")
+    }
+    fn source() -> Gguf { Gguf::open(path()).unwrap() }
+    #[test]
+    fn minicpm5_headers_tokenizer_and_feature_gate() {
+        let g = source();
+        let bytes = std::fs::read(path()).unwrap();
+        let header = crate::gguf::RemoteHeader::parse("tiny-minicpm5.gguf",
+            &bytes[..g.data_offset], bytes.len() as u64).unwrap();
+        let remote = Arc::new(Gguf::from_remote_headers(vec![header]).unwrap());
+        if cfg!(feature = "experimental-minicpm5") {
+            assert_eq!(validate_hub_header(remote).unwrap(), ("minicpm5_moe".into(), 16));
+            let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+            assert_eq!(tokenizer.pre_tokenizer(), "minicpm5");
+            assert!(tokenizer.is_eos(256) && tokenizer.is_eos(259));
+            assert_eq!(tokenizer.decode(&tokenizer.encode("abc 1234</s>").unwrap()).unwrap(), "abc 1234</s>");
+        } else {
+            assert!(Model::load(Arc::new(g), 16).unwrap_err().to_string().contains("experimental-minicpm5"));
+            assert!(validate_hub_header(remote).unwrap_err().to_string().contains("experimental-minicpm5"));
+        }
+    }
+    #[cfg(feature = "experimental-minicpm5")]
+    fn close(actual: &[f32], expected: &serde_json::Value) {
+        let expected: Vec<f32> = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(a.is_finite() && (a-e).abs() <= 3e-5 + e.abs()*2e-5, "element {i}: {a} != {e}");
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_full_model_matches_independent_dense_gated_routed_shared_equations() {
+        let golden: serde_json::Value = serde_json::from_slice(&std::fs::read(path().with_extension("reference.json")).unwrap()).unwrap();
+        let prompt: Vec<u32> = serde_json::from_value(golden["prompt"].clone()).unwrap();
+        for (normalize, key) in [(true, "normalized"), (false, "unnormalized")] {
+            let mut g = source();
+            g.meta.insert("minicpm5_moe.expert_weights_norm".into(), Value::Bool(normalize));
+            let model = Model::load(Arc::new(g), 16).unwrap();
+            assert_eq!(model.config.head_count, 4);
+            assert_eq!(model.config.head_count_kv, 2);
+            assert_eq!(model.config.embedding_length, 8);
+            assert!(model.layers.iter().all(|layer| layer.query_norm.is_empty() && layer.key_norm.is_empty()));
+            let mut state = model.new_sequence();
+            let mut last = Step::default();
+            for (i, &token) in prompt.iter().enumerate() {
+                model.step_into(&mut state, token, &mut last).unwrap();
+                close(&last.hidden, &golden[key]["steps"][i]["hidden"]);
+                close(&last.logits, &golden[key]["steps"][i]["logits"]);
+            }
+            for layer in 0..3 {
+                let (keys, values) = state.kv(layer).unwrap();
+                close(keys, &golden[key]["keys"][layer]);
+                close(values, &golden[key]["values"][layer]);
+            }
+            let mut prefill = model.new_sequence();
+            assert_eq!(model.prefill(&mut prefill, &prompt).unwrap().logits, last.logits);
+            for layer in 0..3 { assert_eq!(state.kv(layer), prefill.kv(layer)); }
+            state.reset();
+            assert_eq!(state.position(), 0);
+            assert_eq!(model.prefill(&mut state, &prompt).unwrap().logits, last.logits);
+        }
+        for value in golden["omission_max_logit_error"].as_object().unwrap().values() {
+            assert!(value.as_f64().unwrap() > 1e-3);
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_unsupported_variants_and_missing_semantics_are_rejected() {
+        for (suffix, value) in [
+            ("expert_group_count", Value::U32(2)),
+            ("expert_group_used_count", Value::U32(2)),
+            ("expert_gating_func", Value::U32(1)),
+            ("leading_dense_block_count", Value::U32(3)),
+            ("expert_shared_count", Value::U32(3)),
+            ("expert_weights_norm_eps", Value::F32(1e-3)),
+            ("logit_scale", Value::F32(2.0)),
+            ("attention.value_length", Value::U32(8)),
+            ("attention.q_lora_rank", Value::U32(4)),
+        ] {
+            let mut g = source();
+            g.meta.insert(format!("minicpm5_moe.{suffix}"), value);
+            assert!(Model::load(Arc::new(g), 16).is_err(), "{suffix}");
+        }
+        for suffix in ["expert_weights_norm", "expert_weights_scale"] {
+            let mut g = source();
+            g.meta.remove(&format!("minicpm5_moe.{suffix}"));
+            assert!(Model::load(Arc::new(g), 16).is_err());
+        }
+        for tensor in ["blk.0.attn_gate.weight", "blk.1.exp_probs_b.bias", "blk.1.ffn_down_shexp.weight"] {
+            let mut g = source(); g.tensors.remove(tensor);
+            assert!(Model::load(Arc::new(g), 16).is_err(), "{tensor}");
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_failed_shared_projection_rolls_back_all_cache_layers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Debug)]
+        struct Failing { key: crate::gguf::TensorKey, armed: Arc<AtomicBool> }
+        impl MatvecExecutor for Failing {
+            fn matvec(&self, tensor: &Tensor<'_>, input: &[f32], output: &mut [f32]) -> Result<()> {
+                ensure!(!(self.armed.load(Ordering::Relaxed) && tensor.cache_key() == self.key), "injected shared projection failure");
+                tensor.matvec_into(input, output)
+            }
+            fn name(&self) -> &'static str { "test" }
+        }
+        let g = Arc::new(source());
+        let armed = Arc::new(AtomicBool::new(false));
+        let executor = Arc::new(Failing { key: g.tensor("blk.1.ffn_down_shexp.weight").unwrap().cache_key(), armed: Arc::clone(&armed) });
+        let model = Model::load_with_executor(g, 16, executor).unwrap();
+        let mut state = model.new_sequence();
+        model.step(&mut state, 65).unwrap();
+        let saved: Vec<_> = (0..3).map(|i| { let (k,v)=state.kv(i).unwrap(); (k.to_vec(),v.to_vec()) }).collect();
+        armed.store(true, Ordering::Relaxed);
+        assert!(model.step(&mut state, 66).is_err());
+        assert!(model.prefill(&mut state, &[66, 90]).is_err());
+        assert_eq!(state.position(), 1);
+        for (i,(k,v)) in saved.iter().enumerate() { assert_eq!(state.kv(i).unwrap(), (k.as_slice(),v.as_slice())); }
+        armed.store(false, Ordering::Relaxed);
+        let actual = model.step(&mut state, 66).unwrap();
+        let mut fresh = model.new_sequence();
+        assert_eq!(actual.logits, model.prefill(&mut fresh, &[65,66]).unwrap().logits);
     }
 }

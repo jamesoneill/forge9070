@@ -1,5 +1,8 @@
 //! Ordinary Qwen3 execution with GPU-resident state and bounded MoE weights.
 //! Dense weights stay resident; selected experts use the shared packed cache.
+#[cfg(test)]
+#[path = "speculative_gpu_tests.rs"]
+mod speculative_gpu_tests;
 use super::context::{
     Buffer, Commands, Device, DeviceOptions, KvPlacement, Operation, Push, bytes_of_f32,
     bytes_of_f32_mut, float_bytes,
@@ -158,6 +161,8 @@ pub struct GpuSequence {
     hidden: Arc<Buffer>,
     status: Arc<Buffer>,
     readback: Arc<Buffer>,
+    // Lazily allocated only for explicit bounded block verification.
+    verification_readback: Option<Arc<Buffer>>,
     keys: Vec<Arc<Buffer>>,
     values: Vec<Arc<Buffer>>,
     kv_width: usize,
@@ -1641,6 +1646,7 @@ impl GpuModel {
             hidden,
             status,
             readback,
+            verification_readback: None,
             keys,
             values,
             kv_width,
@@ -1655,6 +1661,178 @@ impl GpuModel {
     }
     pub fn step_into(&self, sequence: &mut GpuSequence, token: u32, out: &mut Step) -> Result<()> {
         self.prefill_into(sequence, &[token], out)
+    }
+    pub(crate) fn speculative_verification_mode(&self) -> Result<&'static str> {
+        Ok(if self.cache.is_some() {
+            "serial_target_reference"
+        } else {
+            "vulkan_recorded_token_block"
+        })
+    }
+
+    /// Only the initialized causal KV prefix is visible to future tokens.
+    /// Rejected suffix rows can remain allocated and will be overwritten.
+    pub(crate) fn rewind_speculative(
+        &self,
+        sequence: &mut GpuSequence,
+        position: usize,
+    ) -> Result<()> {
+        ensure!(Arc::ptr_eq(&self.owner, &sequence.owner), "GPU sequence belongs to a different model");
+        ensure!(!sequence.poisoned, "GPU sequence failed during submission and must be recreated");
+        ensure!(position <= sequence.position, "speculative rollback cannot advance the sequence");
+        sequence.position = position;
+        Ok(())
+    }
+
+    /// Every returned row is the target output after the corresponding token.
+    /// Dense graphs record all rows into one submission. Routed MoE retains its
+    /// exact existing serial execution, including every selected expert.
+    pub(crate) fn verify_tokens(
+        &self,
+        sequence: &mut GpuSequence,
+        tokens: &[u32],
+        outputs: &mut Vec<Step>,
+    ) -> Result<()> {
+        let bytes = crate::speculative::check_block_size(
+            tokens.len(), self.vocab_size(), self.config.embedding_length,
+        )?;
+        ensure!(Arc::ptr_eq(&self.owner, &sequence.owner), "GPU sequence belongs to a different model");
+        ensure!(!sequence.poisoned, "GPU sequence failed during submission and must be recreated");
+        let end = sequence.position.checked_add(tokens.len()).context("GPU context position overflow")?;
+        ensure!(end <= self.context(), "GPU context capacity exceeded");
+        ensure!(tokens.iter().all(|t| (*t as usize) < self.vocab_size()), "GPU input token is outside vocabulary");
+        let start = sequence.position;
+        if self.cache.is_none()
+            && sequence.verification_readback.as_ref().is_none_or(|buffer| buffer.size < bytes as u64)
+        {
+            sequence.verification_readback = Some(self.device.host(bytes)?);
+        }
+        outputs.resize_with(tokens.len(), Step::default);
+        let result = if self.cache.is_some() {
+            tokens.iter().zip(outputs.iter_mut()).try_for_each(|(&token, output)| {
+                self.step_into(sequence, token, output)
+            })
+        } else {
+            self.ensure_capacity(sequence, end)
+                .and_then(|()| self.execute_verification_block(sequence, tokens, outputs))
+        };
+        match result {
+            Ok(()) => {
+                sequence.position = end;
+                Ok(())
+            }
+            Err(error) => {
+                sequence.position = start;
+                sequence.poisoned = true;
+                outputs.clear();
+                Err(error)
+            }
+        }
+    }
+
+    fn execute_verification_block(
+        &self,
+        s: &mut GpuSequence,
+        tokens: &[u32],
+        outputs: &mut [Step],
+    ) -> Result<()> {
+        let host = Arc::clone(s.verification_readback.as_ref().context("missing verification readback")?);
+        let logits_bytes = float_bytes(s.vocabulary)?;
+        let hidden_bytes = float_bytes(s.embedding)?;
+        let row_bytes = logits_bytes + hidden_bytes;
+        let status_offset = row_bytes * tokens.len();
+        self.prepare_rope_tables(s, tokens.len())?;
+        s.commands.begin()?;
+        unsafe {
+            self.device.raw.cmd_fill_buffer(s.commands.raw, s.status.raw, 0, 4, 0);
+        }
+        self.record_rope_upload(&s.commands, s, tokens.len());
+        s.commands.transfer_to_compute();
+        for (offset, &token) in tokens.iter().enumerate() {
+            let position = s.position + offset;
+            for op in &s.forward {
+                let mut push = op.operation.push.clone();
+                let mut groups = op.operation.groups;
+                match op.dynamic {
+                    Dynamic::Fixed | Dynamic::Experts => {}
+                    Dynamic::Embedding => push.0[2] = token,
+                    Dynamic::Rope => {
+                        push.0[3] = position as u32;
+                        if push.0[15] & 256 != 0 {
+                            push.0[10] = (offset * self.config.head_dim) as u32;
+                        }
+                    }
+                    Dynamic::Store => push.0[2] = position as u32,
+                    Dynamic::Scores => {
+                        push.0[1] = (position + 1) as u32;
+                        groups[0] = (position + 1) as u32;
+                    }
+                    Dynamic::Attention => push.0[1] = (position + 1) as u32,
+                    Dynamic::CompactScores => {
+                        push.0[1] = (position + 1) as u32;
+                        groups[0] = (position + 1).div_ceil(1024) as u32;
+                    }
+                    Dynamic::CompactAttention => push.0[1] = (position + 1).div_ceil(1024) as u32,
+                }
+                s.commands.record(&op.operation, &push, groups);
+            }
+            for op in &s.project {
+                s.commands.record(&op.operation, &op.operation.push, op.operation.groups);
+            }
+            s.commands.compute_to_transfer();
+            unsafe {
+                self.device.raw.cmd_copy_buffer(
+                    s.commands.raw, s.logits.raw, host.raw,
+                    &[vk::BufferCopy {
+                        src_offset: 0, dst_offset: (offset * row_bytes) as u64,
+                        size: logits_bytes as u64,
+                    }],
+                );
+                self.device.raw.cmd_copy_buffer(
+                    s.commands.raw, s.hidden.raw, host.raw,
+                    &[vk::BufferCopy {
+                        src_offset: 0, dst_offset: (offset * row_bytes + logits_bytes) as u64,
+                        size: hidden_bytes as u64,
+                    }],
+                );
+                if offset + 1 < tokens.len() {
+                    // Finish the transfer READ before the next token overwrites
+                    // logits/hidden. This is a write-after-read dependency.
+                    self.device.raw.cmd_pipeline_barrier(
+                        s.commands.raw,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)],
+                        &[], &[],
+                    );
+                }
+            }
+        }
+        unsafe {
+            self.device.raw.cmd_copy_buffer(
+                s.commands.raw, s.status.raw, host.raw,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: status_offset as u64, size: 4 }],
+            );
+        }
+        s.commands.transfer_to_host();
+        s.commands.submit()?;
+        let mut status = [0u8; 4];
+        host.read(status_offset, &mut status)?;
+        ensure!(u32::from_ne_bytes(status) == 0,
+            "independent Vulkan computation produced a non-finite intermediate");
+        self.device.readbacks.fetch_add((status_offset + 4) as u64, Ordering::Relaxed);
+        for (offset, output) in outputs.iter_mut().enumerate() {
+            output.logits.resize(s.vocabulary, 0.0);
+            output.hidden.resize(s.embedding, 0.0);
+            host.read(offset * row_bytes, bytes_of_f32_mut(&mut output.logits))?;
+            host.read(offset * row_bytes + logits_bytes, bytes_of_f32_mut(&mut output.hidden))?;
+            ensure!(output.logits.iter().chain(&output.hidden).all(|x| x.is_finite()),
+                "independent Vulkan output is non-finite");
+        }
+        Ok(())
     }
     pub fn prefill(&self, sequence: &mut GpuSequence, tokens: &[u32]) -> Result<Step> {
         let mut step = Step::default();

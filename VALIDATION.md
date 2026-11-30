@@ -1,5 +1,19 @@
 # Nextora validation record
 
+## Experimental performance lab, 30 November 2026
+
+The recovered feature branch passed 224 default and 227 all-feature Linux Rust
+tests, 21 release CLI checks, 30 HTTP checks and four explicitly run software
+Vulkan tests. MiniCPM5 and learned DSpark use independent numerical fixtures,
+including full BF16 draft execution. The backend comparison runner passed its
+evidence tests and a real native CPU smoke. Both release executables built.
+
+See the [complete validation record](docs/validation/performance-lab-2026-11-30.md)
+and [structured evidence](docs/validation/performance-lab-2026-11-30.json) for
+commands, checked source hashes, detailed coverage and limits. Pretrained-pair
+parity, Windows execution and physical RX 9070 XT/ROCm speed are unverified in
+this run; learned DSpark currently uses serial CPU/hybrid target verification.
+
 ## Integrated model setup and Vulkan decode, 24 November 2026
 
 The integrated source on top of `5ead89a` passed 197 Linux and 196 Windows

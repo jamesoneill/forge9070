@@ -7,6 +7,7 @@
 
 pub(crate) mod autotune;
 pub mod cli;
+pub mod dspark;
 // Preserve the existing bounded, tracked-only repository context packer.
 #[path = "../../../src/code_context.rs"]
 pub mod context;
@@ -14,6 +15,7 @@ pub mod gguf;
 pub mod insight;
 pub mod inkling_plan;
 pub mod math;
+pub(crate) mod sparse_attention;
 pub mod model_fit;
 pub mod offline_quant;
 pub mod memory;
@@ -28,13 +30,32 @@ pub mod qwen35;
 pub mod rope;
 pub mod runtime;
 pub mod server;
+pub mod speculative;
 pub mod tokenizer;
 pub mod vulkan;
 
 pub const ENGINE_ID: &str = "nextora-native";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Discovery, planning and execution use the same build-time contract.
+pub(crate) fn architecture_backends(architecture: &str) -> &'static [&'static str] {
+    match architecture {
+        "qwen3" | "qwen3moe" | "qwen4exp" => &["cpu", "vulkan", "hybrid"],
+        "qwen35" => &["cpu", "hybrid"],
+        "minicpm5_moe" if cfg!(feature = "experimental-minicpm5") => &["cpu", "hybrid"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn supports_architecture(architecture: &str) -> bool {
+    !architecture_backends(architecture).is_empty()
+}
+
 pub fn capabilities() -> serde_json::Value {
+    let architectures: Vec<_> = ["qwen3", "qwen3moe", "qwen35", "qwen4exp", "minicpm5_moe"]
+        .into_iter().filter(|arch| supports_architecture(arch)).collect();
+    let architecture_backends: serde_json::Map<_, _> = architectures.iter()
+        .map(|arch| (arch.to_string(), serde_json::json!(architecture_backends(arch)))).collect();
     let direct_experts = serde_json::json!({
             "automatic":false,"automatic_uses":"packed","explicit_opt_in":true,
             "nonexpert_pipeline":"ordinary_single_buffer_with_verified_f32_specializations",
@@ -53,14 +74,14 @@ pub fn capabilities() -> serde_json::Value {
                 "compared_logits":19447808,"bit_exact_to_packed":true,"scope":"specified model, hardware and trajectory only"},
             "other_models_and_hardware":"experimental; numerical equivalence not verified"
         });
-    serde_json::json!({
+    let mut capabilities = serde_json::json!({
         "engine": ENGINE_ID,
         "version": ENGINE_VERSION,
         "independent_runtime": true,
         "rusting_strata_dependency": false,
         "stage": "native_gpu_and_coding_api_target_hardware_acceptance_pending",
-        "architectures": ["qwen3", "qwen3moe", "qwen35", "qwen4exp"],
-        "architecture_backends": {"qwen3":["cpu","vulkan","hybrid"],"qwen3moe":["cpu","vulkan","hybrid"],"qwen35":["cpu","hybrid"],"qwen4exp":["cpu","vulkan","hybrid"]},
+        "architectures": architectures,
+        "architecture_backends": architecture_backends,
         "weight_formats": ["F32", "F16", "BF16", "Q4_0", "Q8_0", "Q2_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"],
         "backends": ["cpu", "vulkan", "hybrid"],
         "backend_policies": ["auto", "cpu", "vulkan", "hybrid"],
@@ -69,7 +90,7 @@ pub fn capabilities() -> serde_json::Value {
         "gpu_vendor_policy": "capabilities_not_vendor_or_model",
         "supported_host_os": ["windows", "linux"],
         "native_accelerator_apis": ["vulkan"],
-        "auto_backend": {"preference": "compatible_vulkan_then_cpu", "resolution": "before_host_memory_planning", "explicit_vulkan_options_disable_cpu_fallback": true, "model_or_execution_errors_trigger_fallback": false},
+        "auto_backend": {"preference": "architecture_supported_compatible_vulkan_then_cpu", "resolution": "before_host_memory_planning", "explicit_vulkan_options_disable_cpu_fallback": true, "model_or_execution_errors_trigger_fallback": false},
         "vulkan": true,
         "qwen3_8": true,
         "gguf_shards": true,
@@ -90,5 +111,10 @@ pub fn capabilities() -> serde_json::Value {
         "fallback": "auto_selection_only_no_runtime_or_external_fallback",
         "qwen_vulkan_budget_policy": "retain_every_selected_expert; explicit_counted_CPU_expert_execution_if_device_working_set_cannot_fit",
         "hardware_performance_claim": "none"
-    })
+    });
+    capabilities["experimental_minicpm5"] = serde_json::json!({"compiled":cfg!(feature="experimental-minicpm5"),"architecture":"minicpm5_moe","pretrained_model_parity_verified":false});
+    capabilities["experimental_sparse_attention"] = serde_json::json!({"compiled":cfg!(feature="experimental-sparse-attention"),"architecture":"qwen4exp","opt_in":"NEXTORA_SPARSE_FLASH_ATTENTION=1","selection":"existing_QSA_cells","physical_gpu_performance_verified":false});
+    capabilities["experimental_speculative"] = serde_json::json!({"compiled":cfg!(feature="experimental-speculative"),"command":"speculate","draft_source":"prompt_lookup","sampling":"greedy","http_enabled":false,"physical_gpu_performance_verified":false});
+    capabilities["experimental_dspark"] = serde_json::json!({"compiled":cfg!(feature="experimental-dspark"),"command":"dspark-generate","draft_source":"Qwen3DSparkModel_vanilla","draft_backend":"cpu","target_architecture":"qwen3","target_backends":["cpu","hybrid"],"target_verification":"serial_exact_greedy","http_enabled":false,"pretrained_model_parity_verified":false,"physical_gpu_performance_verified":false});
+    capabilities
 }

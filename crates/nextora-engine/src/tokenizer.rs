@@ -26,6 +26,9 @@ use tokenizers::{AddedToken, PreTokenizerWrapper, SplitDelimiterBehavior};
 // https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/tokenizer.json
 const QWEN35_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// MiniCPM5 applies number chunks first, then this second split. Combining
+// them into one regex changes whitespace adjacent to numbers.
+const MINICPM5_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     bpe: tokenizers::Tokenizer,
@@ -168,8 +171,8 @@ impl Tokenizer {
             .and_then(Value::as_str)
             .context("tokenizer.ggml.pre must explicitly identify the pre-tokenizer")?;
         ensure!(
-            matches!(pre, "qwen2" | "qwen35" | "gpt2" | "default"),
-            "unsupported pre-tokenizer {pre:?}; supported: qwen2, qwen35, gpt2, default"
+            matches!(pre, "qwen2" | "qwen35" | "minicpm5" | "gpt2" | "default"),
+            "unsupported pre-tokenizer {pre:?}; supported: qwen2, qwen35, minicpm5, gpt2, default"
         );
 
         for name in [
@@ -268,24 +271,35 @@ impl Tokenizer {
 
         let model = BPE::builder()
             .vocab_and_merges(vocabulary, merges)
+            .ignore_merges(pre == "minicpm5")
             .build()
             .map_err(|error| anyhow!("cannot construct GGUF BPE tokenizer: {error}"))?;
         let mut bpe = tokenizers::Tokenizer::new(model);
-        if matches!(pre, "qwen2" | "qwen35") {
+        if matches!(pre, "qwen2" | "qwen35" | "minicpm5") {
             if pre == "qwen35" {
                 bpe.with_normalizer(Some(tokenizers::normalizers::unicode::NFC))
                     .map_err(|error| anyhow!("cannot construct Qwen3.5 NFC normalizer: {error}"))?;
             }
             let split = Split::new(
-                SplitPattern::Regex(if pre == "qwen35" { QWEN35_SPLIT } else { QWEN2_SPLIT }.to_owned()),
+                SplitPattern::Regex(match pre {
+                    "qwen35" => QWEN35_SPLIT,
+                    "minicpm5" => MINICPM5_SPLIT,
+                    _ => QWEN2_SPLIT,
+                }.to_owned()),
                 SplitDelimiterBehavior::Isolated,
                 false,
             )
             .map_err(|error| anyhow!("cannot construct Qwen pre-tokenizer: {error}"))?;
-            bpe.with_pre_tokenizer(Some(Sequence::new(vec![
-                PreTokenizerWrapper::Split(split),
-                PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
-            ])));
+            let mut stages = Vec::new();
+            if pre == "minicpm5" {
+                stages.push(PreTokenizerWrapper::Split(Split::new(
+                    SplitPattern::Regex(r"\p{N}{1,3}".to_owned()),
+                    SplitDelimiterBehavior::Isolated, false,
+                ).map_err(|error| anyhow!("cannot construct MiniCPM5 number split: {error}"))?));
+            }
+            stages.push(PreTokenizerWrapper::Split(split));
+            stages.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)));
+            bpe.with_pre_tokenizer(Some(Sequence::new(stages)));
         } else {
             bpe.with_pre_tokenizer(Some(ByteLevel::new(false, false, true)));
         }
@@ -903,5 +917,43 @@ mod tests {
             false
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod minicpm5_tokenizer_tests {
+    use super::*;
+    #[test]
+    fn minicpm5_number_stages_ignore_merges_specials_and_unicode() {
+        let mut g = Gguf::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen3.gguf")).unwrap();
+        g.meta.insert("tokenizer.ggml.pre".into(), Value::String("minicpm5".into()));
+        let extra = ["hello", "123", "456", " 123", "'m", "١٢٣", "٤"];
+        let first = g.meta["tokenizer.ggml.tokens"].as_array().unwrap().len() as u32;
+        let Value::Array(tokens) = g.meta.get_mut("tokenizer.ggml.tokens").unwrap() else { panic!() };
+        for piece in extra { tokens.push(Value::String(piece.bytes().map(byte_symbol).collect())); }
+        tokens.push(Value::String("</s>".into()));
+        let Value::Array(kinds) = g.meta.get_mut("tokenizer.ggml.token_type").unwrap() else { panic!() };
+        kinds.extend(std::iter::repeat_n(Value::U32(1), extra.len()));
+        kinds.push(Value::U32(3));
+        let eos = first + extra.len() as u32;
+        g.meta.insert("tokenizer.ggml.eos_token_id".into(), Value::U32(eos));
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(t.pre_tokenizer(), "minicpm5");
+        assert_eq!(t.encode("hello").unwrap(), vec![first]); // no merge path exists
+        assert_eq!(t.encode("1234567").unwrap(), vec![first+1, first+2, b'7' as u32]);
+        assert_eq!(t.encode(" 123").unwrap(), vec![b' ' as u32, first+1]);
+        assert_eq!(t.encode("I'm").unwrap(), vec![b'I' as u32, first+4]);
+        assert_eq!(t.encode("١٢٣٤").unwrap(), vec![first+5, first+6]);
+        assert_eq!(t.encode("</s>").unwrap(), vec![eos]);
+        assert!(t.is_eos(eos) && t.is_eos(258));
+        assert_ne!(t.encode("cafe\u{301}").unwrap(), t.encode("café").unwrap());
+        for text in ["hello 1234567 I'm ١٢٣٤", "cafe\u{301} 日本語 😀\n</s>"] {
+            let ids = t.encode(text).unwrap();
+            assert_eq!(t.decode(&ids).unwrap(), text);
+            let mut decoder = t.stream_decoder();
+            let streamed: String = ids.into_iter().filter_map(|id| decoder(id).unwrap()).collect();
+            assert_eq!(streamed, text);
+        }
     }
 }

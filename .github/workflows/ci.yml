@@ -49,6 +49,15 @@ jobs:
           python scripts/validate-native-gpu-api.py --help
           python scripts/benchmark-concurrency.py --help
           python scripts/test-benchmark-concurrency.py
+          python scripts/benchmark-backends.py --help
+          python scripts/test-benchmark-backends.py
+      - name: Reproduce the MiniCPM5 fixture
+        run: python scripts/make_minicpm5_fixture.py tests/fixtures/tiny-minicpm5.gguf --check
+      - name: Check DSpark conversion and reproduce its fixtures
+        run: |
+          python scripts/convert_dspark.py --help
+          python scripts/test-convert-dspark.py
+          python scripts/make_dspark_fixture.py --check
       - name: Check release gates and portable archive integrity
         run: python .github/scripts/test-release.py
       - name: Install shader validation tools
@@ -67,6 +76,10 @@ jobs:
             -Icrates/nextora-engine/shaders crates/nextora-engine/shaders/ops.comp \
             -o artifacts/nextora-ops-fast.spv
           spirv-val --target-env vulkan1.1 artifacts/nextora-ops-fast.spv
+          glslangValidator -V --target-env vulkan1.1 \
+            crates/nextora-engine/shaders/sparse_attention.comp \
+            -o artifacts/nextora-sparse-attention.spv
+          spirv-val --target-env vulkan1.1 artifacts/nextora-sparse-attention.spv
           for module in crates/nextora-engine/src/vulkan/*.spv; do
             spirv-val --target-env vulkan1.1 "$module"
           done
@@ -106,6 +119,8 @@ jobs:
           rustc --version --verbose
       - name: Test the independent engine
         run: cargo test --locked -p nextora-engine --lib --bins
+      - name: Test all experimental native features
+        run: cargo test --locked -p nextora-engine --all-features --lib --bins
       - name: Test the legacy command alias forwards to the same native engine
         run: cargo test --locked -p nextora-cli --bin nextora-cli
       - name: Build native engine and legacy command alias
@@ -154,6 +169,13 @@ jobs:
         run: |
           cargo test --locked -p nextora-engine --lib software_vulkan -- --ignored --test-threads=1
           cargo test --locked -p nextora-engine --lib compact_kv_ -- --include-ignored --test-threads=1
+      - name: Check experimental sparse attention and speculative verification
+        if: runner.os == 'Linux'
+        env:
+          NEXTORA_VULKAN_TEST: '1'
+        run: |
+          cargo test --locked -p nextora-engine --all-features --lib sparse_flash -- --ignored --test-threads=1
+          cargo test --locked -p nextora-engine --all-features --lib speculative -- --ignored --test-threads=1
       - name: Check Vulkan HTTP concurrency correctness
         if: runner.os == 'Linux'
         env:

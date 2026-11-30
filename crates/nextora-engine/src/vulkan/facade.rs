@@ -29,8 +29,8 @@ impl GpuModel {
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
     ) -> Result<Self> {
-        if source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("qwen35") || source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("minicpm5_moe") {
-            bail!("Qwen3.5/Qwen3.8 dense currently supports the native CPU or Hybrid backend; the resident Vulkan graph is not implemented");
+        if let Some(arch @ ("qwen35" | "minicpm5_moe")) = source.meta.get("general.architecture").and_then(GgufValue::as_str) {
+            bail!("{arch} currently supports the native CPU or Hybrid backend; the resident Vulkan graph is not implemented");
         }
         if source
             .meta
@@ -105,6 +105,36 @@ impl GpuModel {
         match (self, s) {
             (Self::Ordinary(m), GpuSequence::Ordinary(s)) => m.step_into(s, token, out),
             (Self::Qwen38(m), GpuSequence::Qwen38(s)) => m.step_into(s, token, out),
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn speculative_verification_mode(&self) -> Result<&'static str> {
+        match self {
+            Self::Ordinary(model) => model.speculative_verification_mode(),
+            Self::Qwen38(_) => bail!("speculative verification does not support Qwen4Exp recurrent state"),
+        }
+    }
+    pub(crate) fn verify_tokens(
+        &self, s: &mut GpuSequence, tokens: &[u32], outputs: &mut Vec<Step>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.verify_tokens(sequence, tokens, outputs)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("speculative verification does not support Qwen4Exp recurrent state")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn rewind_speculative(&self, s: &mut GpuSequence, position: usize) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.rewind_speculative(sequence, position)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("speculative rollback does not support Qwen4Exp recurrent state")
+            }
             _ => bail!("GPU model and sequence architectures differ"),
         }
     }

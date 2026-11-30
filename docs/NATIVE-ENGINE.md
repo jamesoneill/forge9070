@@ -7,6 +7,12 @@ text paths. The HTTP catalogue admits validated dense and MoE checkpoints.
 The `qwen35` adapter initially supports CPU and hybrid execution; resident
 Vulkan execution remains specific to the other implemented families.
 
+The [experimental performance lab](PERFORMANCE-LAB.md) adds opt-in MiniCPM5 MoE,
+sparse QSA attention, prompt-lookup and learned DSpark reference execution.
+MiniCPM5 requires its build feature and supports CPU/hybrid. Automatic backend
+selection checks architecture support before Vulkan discovery; explicit GPU
+settings remain binding. Each experiment documents its numerical and hardware limits.
+
 Use the `nextora` executable for the native engine. The auxiliary `nextora-cli` wrapper invokes the same native implementation. The earlier Strata compatibility server was retired. Its old model provider settings and port 8080 do not carry over automatically. The native runtime keeps the existing MIT and GGML attribution notices.
 
 ## Implemented scope

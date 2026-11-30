@@ -210,7 +210,7 @@ fn choices(repo: &str, revision: &str, info: &Value) -> Result<Vec<Choice>> {
         "Hugging Face returned a different revision"
     );
     let arch = info["gguf"]["architecture"].as_str().unwrap_or("");
-    if !matches!(arch, "qwen3" | "qwen3moe" | "qwen4exp" | "qwen35") {
+    if !crate::supports_architecture(arch) {
         return Ok(vec![]);
     }
     let mut files = BTreeMap::new();
@@ -395,10 +395,7 @@ fn search(query: &str, dir: PathBuf, hub: &Hub) -> Result<Value> {
     for item in candidates
         .iter()
         .filter(|r| {
-            matches!(
-                r["gguf"]["architecture"].as_str(),
-                Some("qwen3" | "qwen3moe" | "qwen4exp" | "qwen35")
-            )
+            r["gguf"]["architecture"].as_str().is_some_and(crate::supports_architecture)
         })
         .take(5)
     {

@@ -104,8 +104,36 @@ impl BackendArgs {
         })
     }
 
-    fn resolve(&self) -> Result<ResolvedBackend> {
-        self.resolve_with_probe(crate::vulkan::select_device)
+    fn resolve_for_architecture(&self, architecture: &str) -> Result<ResolvedBackend> {
+        self.resolve_architecture_with_probe(architecture, crate::vulkan::select_device)
+    }
+
+    fn permits_cpu_selection(&self) -> bool {
+        self.device.is_none() && self.vram_mib == 0 && !self.allow_software_vulkan
+            && !self.fast_math && self.direct_experts != Some(true)
+            && !self.kv_precision.is_compact() && self.kv_placement.is_gpu()
+            && self.kv_ram_mib.is_none()
+    }
+
+    fn resolve_architecture_with_probe(&self, architecture: &str,
+        probe: impl FnOnce(&DeviceOptions) -> Result<Option<usize>>) -> Result<ResolvedBackend> {
+        ensure!(crate::supports_architecture(architecture),
+            "unsupported or disabled architecture {architecture}; MiniCPM5 requires --features experimental-minicpm5");
+        let requested = self.selected()?;
+        if !crate::architecture_backends(architecture).contains(&"vulkan") {
+            ensure!(requested != Backend::Vulkan,
+                "{architecture} supports CPU or hybrid; a resident Vulkan graph is not implemented");
+            if requested == Backend::Auto {
+                ensure!(self.permits_cpu_selection(),
+                    "{architecture} has no resident Vulkan graph; auto cannot discard explicit Vulkan settings");
+                return Ok(ResolvedBackend {
+                    selection: BackendSelection { requested, selected: Backend::Cpu, automatic: true,
+                        reason: format!("{architecture} has no resident Vulkan graph; auto selected CPU before hardware discovery") },
+                    device: self.device_options()?,
+                });
+            }
+        }
+        self.resolve_with_probe(probe)
     }
 
     /// Resolve the policy before any backend-dependent host memory reservation.
@@ -122,8 +150,7 @@ impl BackendArgs {
         } else {
             // An adapter index, allocation cap or software-test permission is
             // deliberate GPU configuration. Never silently discard that intent.
-            let cpu_allowed =
-                self.device.is_none() && self.vram_mib == 0 && !self.allow_software_vulkan && !self.fast_math && self.direct_experts != Some(true) && !self.kv_precision.is_compact() && self.kv_placement.is_gpu() && self.kv_ram_mib.is_none();
+            let cpu_allowed = self.permits_cpu_selection();
             match probe(&device) {
                 Ok(Some(index)) => {
                     device.device_index = Some(index);
@@ -273,7 +300,7 @@ impl RuntimeModel {
         let source = Arc::new(Gguf::open(path)?);
         let checked = Model::load(Arc::clone(&source), context)?;
         ensure!(options.direct_experts != Some(true) || matches!(checked.config().architecture.as_str(), "qwen3" | "qwen3moe"), "direct expert access currently supports ordinary Qwen3 and Qwen3 MoE");
-        let resolved = options.resolve()?;
+        let resolved = options.resolve_for_architecture(&checked.config().architecture)?;
         let backend = resolved.selection.selected;
         ensure!(options.kv_placement.is_gpu() || matches!(checked.config().architecture.as_str(),"qwen3"|"qwen3moe"),
             "RAM context placement currently supports ordinary Qwen3 and Qwen3 MoE");
@@ -287,7 +314,7 @@ impl RuntimeModel {
             (crate::vulkan::inspect_device(&resolved.device)?, serde_json::json!({
                 "execution":"cpu_state_with_bounded_gpu_projection_cache",
                 "full_context_gpu_state":false,"host_context_reserve_bytes":host_plan.state_reserve_bytes,
-                "all_dense_weights_pinned":checked.config().architecture != "qwen35",
+                "all_dense_weights_pinned":!matches!(checked.config().architecture.as_str(), "qwen35" | "minicpm5_moe"),
             }))
         } else { (serde_json::Value::Null, serde_json::Value::Null) };
         Ok(serde_json::json!({"engine":crate::ENGINE_ID,"backend_selection":resolved.selection,
@@ -358,7 +385,7 @@ impl RuntimeModel {
             "detecting",
             "Selecting the execution backend",
         ));
-        let mut resolved = options.resolve()?;
+        let mut resolved = options.resolve_for_architecture(g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown"))?;
         let backend_selection_ms = backend_start.elapsed().as_secs_f64() * 1000.0;
         let backend = resolved.selection.selected;
         if resolved.selection.automatic {
@@ -430,7 +457,7 @@ impl RuntimeModel {
                 let model = Model::load_with_executor(source.clone(), context, executor.clone())?;
                 // Dense Qwen3.5 checkpoints can exceed VRAM; keep their matrix
                 // cache bounded instead of pinning every tensor (including MTP).
-                if source.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("qwen35") && source.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("minicpm5_moe") {
+                if !matches!(source.meta.get("general.architecture").and_then(|v| v.as_str()), Some("qwen35" | "minicpm5_moe")) {
                     executor.pin_dense_with_progress(&source, &uploaded)?;
                 }
                 Execution::Hybrid { model, executor }
@@ -530,6 +557,39 @@ impl RuntimeModel {
             }
             (Execution::Vulkan(m), RuntimeSequence::Vulkan(s)) => m.prefill(s, tokens),
             _ => bail!("sequence belongs to another execution backend"),
+        }
+    }
+    pub(crate) fn speculative_verification_mode(&self) -> Result<&'static str> {
+        ensure!(matches!(self.config().architecture.as_str(), "qwen3" | "qwen3moe"),
+            "speculative verification supports ordinary Qwen3 and Qwen3 MoE");
+        match &self.execution {
+            Execution::Cpu(_) | Execution::Hybrid { .. } => Ok("serial_target_reference"),
+            Execution::Vulkan(model) => model.speculative_verification_mode(),
+        }
+    }
+    pub(crate) fn verify_tokens(&self, state: &mut RuntimeSequence, tokens: &[u32], outputs: &mut Vec<Step>) -> Result<()> {
+        self.speculative_verification_mode()?;
+        match (&self.execution, state) {
+            (Execution::Cpu(model) | Execution::Hybrid {model, ..}, RuntimeSequence::Cpu(sequence)) => model.verify_tokens(sequence,tokens,outputs),
+            (Execution::Vulkan(model), RuntimeSequence::Vulkan(sequence)) => model.verify_tokens(sequence,tokens,outputs),
+            _ => bail!("sequence belongs to another execution backend"),
+        }
+    }
+    pub(crate) fn rewind_speculative(&self, state: &mut RuntimeSequence, position: usize) -> Result<()> {
+        self.speculative_verification_mode()?;
+        match (&self.execution, state) {
+            (Execution::Cpu(model) | Execution::Hybrid {model, ..}, RuntimeSequence::Cpu(sequence)) => model.rewind_speculative(sequence,position),
+            (Execution::Vulkan(model), RuntimeSequence::Vulkan(sequence)) => model.rewind_speculative(sequence,position),
+            _ => bail!("sequence belongs to another execution backend"),
+        }
+    }
+    pub(crate) fn host_memory_plan(&self) -> &crate::memory::HostMemoryPlan { &self.host_plan }
+    pub(crate) fn step_with_taps(&self, state: &mut RuntimeSequence, token: u32, layers: &[usize],
+        project_output: bool, admit_experts: bool, output: &mut Step, taps: &mut Vec<f32>) -> Result<()> {
+        match (&self.execution,state) {
+            (Execution::Cpu(model) | Execution::Hybrid {model,..}, RuntimeSequence::Cpu(sequence)) =>
+                model.step_with_taps(sequence,token,layers,project_output,admit_experts,output,taps),
+            _ => bail!("learned DSpark target taps require explicit CPU or hybrid execution"),
         }
     }
     pub fn future_ram_reserve_bytes(&self) -> u64 {
@@ -685,6 +745,32 @@ mod backend_selection_tests {
             assert_eq!(result.selection.selected, backend);
             assert!(!result.selection.automatic);
         }
+    }
+
+    #[test]
+    fn architecture_policy_resolves_before_discovery_without_discarding_gpu_intent() {
+        let automatic = args(Backend::Auto);
+        let cpu = automatic.resolve_architecture_with_probe("qwen35", |_| panic!("unsupported graph must not probe")).unwrap();
+        assert_eq!(cpu.selection.selected, Backend::Cpu);
+        assert!(cpu.selection.reason.contains("qwen35"));
+        assert!(args(Backend::Vulkan).resolve_architecture_with_probe("qwen35", |_| panic!("must not probe")).is_err());
+        assert!(automatic.resolve_architecture_with_probe("unknown", |_| panic!("must not probe")).is_err());
+        let mini = automatic.resolve_architecture_with_probe("minicpm5_moe", |_| panic!("must not probe"));
+        assert_eq!(mini.is_ok(), cfg!(feature = "experimental-minicpm5"));
+        for change in 0..7 {
+            let mut explicit = args(Backend::Auto);
+            match change {
+                0 => explicit.device = Some(0),
+                1 => explicit.vram_mib = 1,
+                2 => explicit.allow_software_vulkan = true,
+                3 => explicit.fast_math = true,
+                4 => explicit.direct_experts = Some(true),
+                5 => explicit.kv_precision = KvPrecision::Q4_64,
+                _ => explicit.kv_placement = KvPlacement::Ram,
+            }
+            assert!(explicit.resolve_architecture_with_probe("qwen35", |_| panic!("must not probe")).is_err());
+        }
+        assert_eq!(args(Backend::Hybrid).resolve_architecture_with_probe("qwen35", |_| panic!("explicit must not probe")).unwrap().selection.selected, Backend::Hybrid);
     }
 
     #[test]

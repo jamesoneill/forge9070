@@ -443,7 +443,7 @@ pub(super) fn restore_in_background(server: &Arc<Server>, id: String) -> Result<
 }
 
 pub(super) fn native_backends(architecture: &str) -> &'static [&'static str] {
-    if architecture == "qwen35" { &["cpu", "hybrid"] } else { &["cpu", "vulkan", "hybrid"] }
+    crate::architecture_backends(architecture)
 }
 
 #[derive(Serialize)]

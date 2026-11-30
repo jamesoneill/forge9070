@@ -36,6 +36,10 @@ pub enum EngineCommand {
     Quantize(crate::offline_quant::OfflineQuantArgs),
     /// Compare model-level logits and next-token agreement on identical raw prompts.
     Quality(crate::quality::QualityArgs),
+    /// Experimental prompt-lookup proposals with exact greedy target verification.
+    Speculate(crate::speculative::SpeculativeArgs),
+    /// Experimental native learned Qwen3 DSpark drafter with exact greedy target verification.
+    DsparkGenerate(crate::dspark::DsparkArgs),
     /// Read-only hardware advisor using discovery and existing successful native benchmark reports.
     Insight {
         /// JSON report from 'nextora bench --json-out' (repeat for several workloads).
@@ -181,6 +185,20 @@ fn dispatch(command: EngineCommand) -> Result<()> {
             unreachable!("serve dispatches with its own shared worker budget")
         }
         EngineCommand::Doctor => print_json(&crate::runtime::hardware_report()),
+        EngineCommand::Speculate(args) => {
+            let report=crate::speculative::run(args)?;
+            print_json(&report)?;
+            ensure!(report["baseline"]["greedy_tokens_equal"].as_bool()!=Some(false),
+                "speculative verification differs from ordinary greedy generation");
+            Ok(())
+        },
+        EngineCommand::DsparkGenerate(args) => {
+            let report=crate::dspark::run(args)?;
+            print_json(&report)?;
+            ensure!(report["baseline"]["greedy_tokens_equal"].as_bool()!=Some(false),
+                "DSpark verification differs from ordinary greedy generation");
+            Ok(())
+        },
         EngineCommand::Quantize(args) => print_json(&crate::offline_quant::quantize(&args)?),
         EngineCommand::Quality(args) => {
             if let Some(out) = &args.json_out {

@@ -321,6 +321,15 @@ requested context, making room in the expert cache when needed. Selecting a
 large context therefore does not reserve its full KV capacity at load time, but
 long conversations still need the corresponding memory.
 
+### Experimental performance work
+
+The [performance lab](docs/PERFORMANCE-LAB.md) documents optional MiniCPM5 MoE
+loading, sparse QSA attention, prompt-lookup and learned DSpark decoding, and a
+repeatable external ROCm/Vulkan comparison runner. Each experiment has explicit
+build/runtime selection and numerical checks. Synthetic and software Vulkan
+results establish implementation behavior; pretrained parity and physical GPU
+speed remain separate acceptance measurements.
+
 ## Engineering principles
 
 **Measure on the real workload.** Report checkpoint revision, quantization,
@@ -333,7 +342,7 @@ embedding rows, GPU expert storage and per-request state. All allocations need
 headroom; an estimate is not a reservation.
 
 **Show what is still missing.** The native engine does not claim Avalon's HIP
-kernels, custom IQ3_KS format, transfer/compute overlap, speculative decoding or
+kernels, custom IQ3_KS format, transfer/compute overlap or
 elastic reuse of unused KV memory. The [comparison](docs/AVALON-COMPARISON.md)
 records the actual relationship to the reference project.
 

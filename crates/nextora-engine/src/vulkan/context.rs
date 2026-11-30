@@ -754,6 +754,8 @@ pub(crate) struct Device {
     fast_decode: Option<FastDecodeShaders>,
     expert_word_dispatches: AtomicU64,
     router_dispatches: AtomicU64,
+    sparse_flash: Option<vk::Pipeline>,
+    sparse_flash_dispatches: AtomicU64,
     #[cfg(test)]
     pub(crate) diagnostic_pipeline_mode: DiagnosticPipelineMode,
     info: Value,
@@ -941,6 +943,14 @@ impl Device {
         };
         info["tiled_scores_available"] = json!(attention.scores.is_some());
         info["long_attention_available"] = json!(attention.values.is_some());
+        #[cfg(feature = "experimental-sparse-attention")]
+        let sparse_flash = compile_compute_shader(
+            &raw, pipeline_layout, include_bytes!("sparse_attention.spv"),
+        ).ok();
+        #[cfg(not(feature = "experimental-sparse-attention"))]
+        let sparse_flash = None;
+        info["sparse_flash_attention_available"] = json!(sparse_flash.is_some());
+        info["sparse_flash_attention_performance_verified"] = json!(false);
         let direct_experts = info["direct_expert_weights_enabled"]
             .as_bool()
             .unwrap_or(false);
@@ -960,6 +970,8 @@ impl Device {
             fast_decode,
             expert_word_dispatches: AtomicU64::new(0),
             router_dispatches: AtomicU64::new(0),
+            sparse_flash,
+            sparse_flash_dispatches: AtomicU64::new(0),
             #[cfg(test)]
             diagnostic_pipeline_mode: DIAGNOSTIC_PIPELINE_MODE.get(),
             info,
@@ -993,6 +1005,9 @@ impl Device {
     pub fn info(&self) -> Value {
         self.info.clone()
     }
+    pub(crate) fn sparse_flash_available(&self) -> bool {
+        self.sparse_flash.is_some()
+    }
     pub fn reserved(&self) -> u64 {
         self.allocated.load(Ordering::Relaxed)
     }
@@ -1008,6 +1023,7 @@ impl Device {
         "total_live_allocation_bytes":self.reserved().saturating_add(self.host_reserved()),
         "expert_word_dispatches":self.expert_word_dispatches.load(Ordering::Relaxed),
         "f32_router_dispatches":self.router_dispatches.load(Ordering::Relaxed),
+        "sparse_flash_attention_dispatches":self.sparse_flash_dispatches.load(Ordering::Relaxed),
         "direct_expert_weights_enabled":self.direct_experts,
         "direct_expert_weights_supported":self.info["direct_expert_weights_supported"],
         "kv_placement":self.kv_placement.as_str(),
@@ -1268,7 +1284,7 @@ impl Drop for Device {
             let _ = self.raw.device_wait_idle();
             if let Some(shaders) = &self.fast_decode { shaders.destroy(&self.raw); }
             if let Some(direct) = self.direct_pipeline { direct.destroy(&self.raw); }
-            for pipeline in [self.attention.scores, self.attention.values].into_iter().flatten() {
+            for pipeline in [self.attention.scores, self.attention.values, self.sparse_flash].into_iter().flatten() {
                 self.raw.destroy_pipeline(pipeline, None);
             }
             self.raw.destroy_pipeline(self.pipeline, None);
@@ -1561,6 +1577,45 @@ impl Commands {
                 }
             }
         }
+        if matches!(push.0[0], 135 | 136) {
+            use crate::sparse_attention::{CHUNK_CELLS, Shape, partial_elements};
+            ensure!(!array_weights, "sparse Flash Attention requires ordinary descriptors");
+            let shape = Shape {
+                heads: push.0[2] as usize,
+                kv_heads: push.0[3] as usize,
+                width: push.0[4] as usize,
+            };
+            let capacity = push.0[1] as usize;
+            let partial_bytes = (partial_elements(shape, capacity)? * 4) as u64;
+            let chunks = capacity.div_ceil(CHUNK_CELLS);
+            ensure!(
+                push.0[5] as usize == chunks && push.0[6] > 0 && push.0[15] == 0,
+                "invalid sparse Flash Attention push constants"
+            );
+            if push.0[0] == 135 {
+                let kv_bytes = push.0[6] as u64 * shape.kv_heads as u64 * shape.width as u64 * 4;
+                ensure!(
+                    groups == [chunks, shape.heads, 1]
+                        && buffers[1].size >= (shape.heads * shape.width * 4) as u64
+                        && buffers[2].size >= kv_bytes
+                        && buffers[3].size >= partial_bytes
+                        && buffers[4].size >= kv_bytes
+                        && buffers[5].size >= ((capacity + 1) * 4) as u64,
+                    "sparse Flash Attention buffers/dispatch do not match geometry"
+                );
+            } else {
+                ensure!(
+                    groups[2] == 1
+                        && groups[0].saturating_mul(groups[1]) >= shape.heads
+                        && buffers[1].size >= partial_bytes
+                        && buffers[3].size >= (shape.heads * shape.width * 4) as u64,
+                    "sparse Flash Attention merge buffers/dispatch do not match geometry"
+                );
+            }
+            compute.pipeline = self.device.sparse_flash.context(
+                "experimental sparse Flash Attention shader is unavailable",
+            )?;
+        }
         let layout = [compute.set_layout];
         let set = unsafe {
             self.device.raw.allocate_descriptor_sets(
@@ -1756,6 +1811,9 @@ impl Commands {
             }
         }
         self.device.dispatches.fetch_add(1, Ordering::Relaxed);
+        if matches!(push.0[0], 135 | 136) {
+            self.device.sparse_flash_dispatches.fetch_add(1, Ordering::Relaxed);
+        }
         if barrier_after {
             self.compute_barrier();
         } else {
