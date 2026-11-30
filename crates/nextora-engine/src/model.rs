@@ -125,7 +125,17 @@ enum FeedForward {
         gate: String,
         up: String,
         down: String,
+        selection_bias: Option<Vec<f32>>,
+        shared: Option<SharedExpert>,
     },
+}
+
+#[derive(Debug)]
+struct SharedExpert {
+    gate: String,
+    up: String,
+    down: String,
+    width: usize,
 }
 
 #[derive(Debug)]
@@ -138,6 +148,7 @@ struct Layer {
     key: String,
     value: String,
     attention_output: String,
+    attention_gate: Option<String>,
     feed_forward: FeedForward,
 }
 
@@ -171,6 +182,7 @@ struct Scratch {
     key: Vec<f32>,
     value: Vec<f32>,
     attention: Vec<f32>,
+    attention_gate: Vec<f32>,
     projected: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -197,6 +209,7 @@ impl Scratch {
             key: vec![0.0; c.head_count_kv * c.head_dim],
             value: vec![0.0; c.head_count_kv * c.head_dim],
             attention: vec![0.0; c.head_count * c.head_dim],
+            attention_gate: if c.architecture == "minicpm5_moe" { vec![0.0; c.head_count * c.head_dim] } else { Vec::new() },
             projected: vec![0.0; c.embedding_length],
             gate: vec![0.0; ffn],
             up: vec![0.0; ffn],
@@ -398,6 +411,7 @@ fn norm_vector(g: &Gguf, used: &mut BTreeSet<String>, name: String, n: usize) ->
 fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
     // Architecture acceptance does not imply arbitrary combinations of features.
     // Reject variants explicitly, before any state is allocated or token decoded.
+    let minicpm = arch == "minicpm5_moe";
     for suffix in [
         "nextn_predict_layers",
         "leading_dense_block_count",
@@ -421,6 +435,7 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
         "ssm.conv_kernel",
         "full_attention_interval",
     ] {
+        if minicpm && matches!(suffix, "leading_dense_block_count" | "expert_shared_count") { continue; }
         let key = format!("{arch}.{suffix}");
         ensure!(
             optional_integer(g, &key, 0)? == 0,
@@ -456,8 +471,8 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
     }
     let router_function = optional_integer(g, &format!("{arch}.expert_gating_func"), 0)?;
     ensure!(
-        router_function <= 1,
-        "independent Forge CPU engine supports softmax expert routing only"
+        if minicpm { matches!(router_function, 0 | 2) } else { router_function <= 1 },
+        "unsupported expert routing function for {arch}"
     );
     ensure!(
         optional_bool(g, &format!("{arch}.attention.causal"), true)?,
@@ -527,8 +542,10 @@ impl Model {
                 owner: Arc::new(()),
             });
         }
+        let minicpm = architecture == "minicpm5_moe";
+        ensure!(!minicpm || cfg!(feature = "experimental-minicpm5"), "MiniCPM5 requires an experimental-minicpm5 build; real-model validation is pending");
         ensure!(
-            matches!(architecture.as_str(), "qwen3" | "qwen3moe"),
+            minicpm || matches!(architecture.as_str(), "qwen3" | "qwen3moe"),
             "independent Forge model does not support architecture {architecture:?}; supported: qwen3, qwen3moe, qwen35, qwen4exp"
         );
         reject_unsupported_features(&source, &architecture)?;
@@ -603,12 +620,18 @@ impl Model {
                 "tokenizer vocabulary and embedding rows disagree"
             );
         }
-        let is_moe = architecture == "qwen3moe";
+        let is_moe = architecture == "qwen3moe" || minicpm;
         let expert_count = optional_integer(&source, &key("expert_count"), 0)?;
         let experts_per_token = optional_integer(&source, &key("expert_used_count"), 0)?;
         let expert_feed_forward_length =
             optional_integer(&source, &key("expert_feed_forward_length"), 0)?;
         let feed_forward_length = optional_integer(&source, &key("feed_forward_length"), 0)?;
+        let leading_dense = if minicpm { integer(&source, &key("leading_dense_block_count"))? } else { 0 };
+        let shared_count = if minicpm { integer(&source, &key("expert_shared_count"))? } else { 0 };
+        ensure!(!minicpm || leading_dense < block_count, "MiniCPM5 requires at least one routed layer");
+        ensure!(leading_dense == 0 || (1..=1_048_576).contains(&feed_forward_length), "invalid leading dense FFN width");
+        let shared_width = checked_width(shared_count, expert_feed_forward_length, "shared expert")?;
+        ensure!(!minicpm || optional_float(&source, &key("expert_weights_norm_eps"), 0.0)? == 0.0, "custom expert normalization epsilon unsupported");
         if is_moe {
             ensure!(
                 (1..=65536).contains(&expert_count)
@@ -696,8 +719,13 @@ impl Model {
             let name = |suffix: &str| format!("blk.{layer}.{suffix}.weight");
             let attention_norm =
                 norm_vector(&source, &mut used, name("attn_norm"), embedding_length)?;
-            let query_norm = norm_vector(&source, &mut used, name("attn_q_norm"), head_dim)?;
-            let key_norm = norm_vector(&source, &mut used, name("attn_k_norm"), head_dim)?;
+            let (query_norm, key_norm) = if minicpm { (Vec::new(), Vec::new()) } else {
+                (norm_vector(&source, &mut used, name("attn_q_norm"), head_dim)?,
+                 norm_vector(&source, &mut used, name("attn_k_norm"), head_dim)?)
+            };
+            let attention_gate = if minicpm {
+                Some(check_shape(&source, &mut used, name("attn_gate"), &[embedding_length, query_width])?)
+            } else { None };
             let feed_forward_norm =
                 norm_vector(&source, &mut used, name("ffn_norm"), embedding_length)?;
             let query = check_shape(
@@ -724,8 +752,19 @@ impl Model {
                 name("attn_output"),
                 &[query_width, embedding_length],
             )?;
-            let feed_forward = if is_moe {
+            let feed_forward = if is_moe && layer >= leading_dense {
+                let selection_bias = if minicpm {
+                    Some(norm_vector(&source, &mut used, format!("blk.{layer}.exp_probs_b.bias"), expert_count)?)
+                } else { None };
+                let shared = if shared_width > 0 { Some(SharedExpert {
+                    gate: check_shape(&source, &mut used, name("ffn_gate_shexp"), &[embedding_length, shared_width])?,
+                    up: check_shape(&source, &mut used, name("ffn_up_shexp"), &[embedding_length, shared_width])?,
+                    down: check_shape(&source, &mut used, name("ffn_down_shexp"), &[shared_width, embedding_length])?,
+                    width: shared_width,
+                }) } else { None };
                 FeedForward::Moe {
+                    selection_bias,
+                    shared,
                     router: check_shape(
                         &source,
                         &mut used,
@@ -782,6 +821,7 @@ impl Model {
                 key,
                 value,
                 attention_output,
+                attention_gate,
                 feed_forward,
             });
         }
@@ -1001,8 +1041,10 @@ impl Model {
                 &s.normalized,
                 &mut s.value,
             )?;
-            math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
-            math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
+            if layer.attention_gate.is_none() {
+                math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
+                math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
+            }
             math::rope_heads(&mut s.query, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             kv.keys.extend_from_slice(&s.key);
@@ -1018,6 +1060,13 @@ impl Model {
                 &mut s.attention_scores,
                 &mut s.attention,
             )?;
+            if let Some(gate) = &layer.attention_gate {
+                self.executor.matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.attention_gate)?;
+                for (value, logit) in s.attention.iter_mut().zip(&s.attention_gate) {
+                    *value *= crate::minicpm5::sigmoid(*logit);
+                }
+                math::finite(&s.attention, "gated attention")?;
+            }
             self.executor.matvec(
                 &self.source.tensor(&layer.attention_output)?,
                 &s.attention,
@@ -1032,6 +1081,8 @@ impl Model {
             )?;
             match &layer.feed_forward {
                 FeedForward::Dense { gate, up, down } => {
+                    s.gate.resize(c.feed_forward_length, 0.0);
+                    s.up.resize(c.feed_forward_length, 0.0);
                     self.executor
                         .matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.gate)?;
                     self.executor
@@ -1045,20 +1096,25 @@ impl Model {
                     gate,
                     up,
                     down,
+                    selection_bias,
+                    shared,
                 } => {
+                    s.gate.resize(c.expert_feed_forward_length, 0.0);
+                    s.up.resize(c.expert_feed_forward_length, 0.0);
                     self.executor.matvec(
                         &self.source.tensor(router)?,
                         &s.normalized,
                         &mut s.router,
                     )?;
-                    math::route_experts(
-                        &s.router,
-                        c.experts_per_token,
-                        c.normalize_expert_weights,
-                        c.expert_weights_scale,
-                        &mut s.selected,
-                        &mut s.router_probabilities,
-                    )?;
+                    if let Some(bias) = selection_bias {
+                        crate::minicpm5::route(&s.router, bias, c.experts_per_token,
+                            c.normalize_expert_weights, c.expert_weights_scale,
+                            &mut s.selected, &mut s.router_probabilities)?;
+                    } else {
+                        math::route_experts(&s.router, c.experts_per_token,
+                            c.normalize_expert_weights, c.expert_weights_scale,
+                            &mut s.selected, &mut s.router_probabilities)?;
+                    }
 
                     // Retain every host lease through the batched upload/submission.
                     let mut leases = Vec::with_capacity(s.selected.len());
@@ -1078,6 +1134,15 @@ impl Model {
                         expert_output: &mut s.expert_output,
                         output: &mut s.projected,
                     }, admit_experts)?;
+                    if let Some(shared) = shared {
+                        s.gate.resize(shared.width, 0.0);
+                        s.up.resize(shared.width, 0.0);
+                        self.executor.matvec(&self.source.tensor(&shared.gate)?, &s.normalized, &mut s.gate)?;
+                        self.executor.matvec(&self.source.tensor(&shared.up)?, &s.normalized, &mut s.up)?;
+                        math::swiglu(&mut s.gate, &s.up)?;
+                        self.executor.matvec(&self.source.tensor(&shared.down)?, &s.gate, &mut s.expert_output)?;
+                        math::residual_add(&mut s.projected, &s.expert_output)?;
+                    }
                 }
             }
             math::residual_add(&mut s.residual, &s.projected)?;
