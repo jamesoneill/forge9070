@@ -45,7 +45,7 @@ def server(binary,model,parallel=2,queued=1,timeout=5,context=2048,max_tokens=25
     cmd=[str(binary),'--threads','4','serve','--model',str(model),'--models-dir',str(model.parent),
          '--ctx',str(context),'--max-tokens',str(max_tokens),'--port',str(port),'--parallel',str(parallel),
          '--max-queued',str(queued),'--queue-timeout-secs',str(timeout),'--api-key',KEY,
-         '--expert-ram-mib','16','--ram-margin-mib','0']+(backend or ['--cpu'])
+         '--expert-ram-mib','16','--ram-margin-mib','0','--trusted-tool-template-sha256',hashlib.sha256(TEMPLATE.encode()).hexdigest()]+(backend or ['--cpu'])
     with tempfile.TemporaryFile() as log:
         proc=subprocess.Popen(cmd,cwd=ROOT,stdout=log,stderr=log)
         def request(path,body=None,auth=True,content_type='application/json'):
