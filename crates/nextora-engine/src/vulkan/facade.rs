@@ -29,7 +29,7 @@ impl GpuModel {
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
     ) -> Result<Self> {
-        if source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("qwen35") {
+        if source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("qwen35") || source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("minicpm5_moe") {
             bail!("Qwen3.5/Qwen3.8 dense currently supports the native CPU or Hybrid backend; the resident Vulkan graph is not implemented");
         }
         if source
