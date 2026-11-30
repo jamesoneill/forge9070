@@ -18,6 +18,7 @@ pub mod model_fit;
 pub mod offline_quant;
 pub mod memory;
 pub mod model;
+pub(crate) mod minicpm5;
 pub mod performance;
 pub mod protocol;
 pub mod quant;
