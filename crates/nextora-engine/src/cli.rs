@@ -30,6 +30,11 @@ pub enum EngineCommand {
     Serve(crate::server::ServeArgs),
     /// Report CPU availability and eligible Vulkan adapters without claiming execution was verified.
     Doctor,
+    /// Inspect structural integrity and hash every local shard without inference.
+    ModelAudit {
+        #[arg(long)]
+        model: PathBuf,
+    },
     /// Inspect a local GGUF's size and build a conservative memory/quantisation plan.
     ModelFit(crate::model_fit::ModelFitArgs),
     /// Convert eligible floating-point GGUF matrix rows to Q4_0/Q8_0 in a NEW single-file output.
@@ -181,6 +186,19 @@ fn dispatch(command: EngineCommand) -> Result<()> {
             unreachable!("serve dispatches with its own shared worker budget")
         }
         EngineCommand::Doctor => print_json(&crate::runtime::hardware_report()),
+        EngineCommand::ModelAudit { model } => {
+            let g = Gguf::open(&model)?;
+            let digest = crate::protocol::template_digest(&g)?;
+            print_json(&serde_json::json!({
+                "schema": "nextora.model-audit.v1",
+                "shards": g.shard_sha256()?,
+                "template_sha256": digest,
+                "template": g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()),
+                "structural_validation": "passed",
+                "malware_free": null,
+                "trusted": false
+            }))
+        },
         EngineCommand::Quantize(args) => print_json(&crate::offline_quant::quantize(&args)?),
         EngineCommand::Quality(args) => {
             if let Some(out) = &args.json_out {
