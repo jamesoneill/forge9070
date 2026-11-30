@@ -7,17 +7,32 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Fingerprint the exact original template bytes, before normalization.
+pub fn template_digest(g: &Gguf) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    match g.meta.get("tokenizer.chat_template") {
+        None => Ok(None),
+        Some(v) => {
+            let text = v.as_str().context("chat template must be a string")?;
+            ensure!(text.len() <= 1024 * 1024, "chat template exceeds 1 MiB");
+            Ok(Some(format!("{:x}", Sha256::digest(text.as_bytes()))))
+        }
+    }
+}
+
 pub struct ChatTemplate {
     env: Option<minijinja::Environment<'static>>,
+    digest: Option<String>,
 }
 impl ChatTemplate {
     pub fn new(g: &Gguf) -> Result<Self> {
+        let digest = template_digest(g)?;
         let Some(source) = g
             .meta
             .get("tokenizer.chat_template")
             .and_then(|v| v.as_str())
         else {
-            return Ok(Self { env: None });
+            return Ok(Self { env: None, digest });
         };
         let mut env = minijinja::Environment::new();
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
@@ -37,8 +52,22 @@ impl ChatTemplate {
             },
         );
         env.add_template_owned("chat", without_generation_annotations(source)?)?;
-        Ok(Self { env: Some(env) })
+        Ok(Self { env: Some(env), digest })
     }
+
+    /// A digest is an operator approval of template bytes, not a safety
+    /// attestation of the model, tools or prompt. No tools are executed here.
+    pub fn check_tool_trust(&self, request: &ChatRequest, trusted: &[String]) -> Result<()> {
+        let uses_tools = !request.tools.is_empty() || request.messages.iter().any(|m|
+            m.get("tool_calls").is_some() || m.get("role").and_then(Value::as_str) == Some("tool"));
+        if uses_tools {
+            let digest = self.digest.as_ref().context("tool requests require an embedded chat template")?;
+            ensure!(trusted.iter().any(|x| x.eq_ignore_ascii_case(digest)),
+                "tool-enabled requests require an operator-reviewed template; inspect with model-audit and restart with --trusted-tool-template-sha256 {digest}");
+        }
+        Ok(())
+    }
+
     pub fn render(&self, request: &ChatRequest) -> Result<String> {
         if let Some(env) = &self.env {
             let mut values = json!({"messages":request.messages,"add_generation_prompt":true,
@@ -776,6 +805,18 @@ mod tests {
         let mut request = request.clone();
         request["cache_salt"] = Value::Null;
         assert!(ChatRequest::parse(&request, 128).unwrap().cache_salt.is_none());
+    }
+
+    #[test]
+    fn tool_template_review_is_exact_and_plain_chat_is_unaffected() {
+        let digest = "a".repeat(64);
+        let template = ChatTemplate { env: None, digest: Some(digest.clone()) };
+        let tools = req();
+        assert!(template.check_tool_trust(&tools, &[]).is_err());
+        assert!(template.check_tool_trust(&tools, &["b".repeat(64)]).is_err());
+        assert!(template.check_tool_trust(&tools, &[digest]).is_ok());
+        let plain = ChatRequest::parse(&json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),128).unwrap();
+        assert!(template.check_tool_trust(&plain, &[]).is_ok());
     }
 
     #[test]
