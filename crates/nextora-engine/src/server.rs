@@ -60,6 +60,9 @@ pub struct ServeArgs {
     pub max_connections: usize,
     #[arg(long)]
     pub api_key: Option<String>,
+    /// SHA-256 of an operator-reviewed embedded chat template; repeat for multiple templates.
+    #[arg(long)]
+    pub trusted_tool_template_sha256: Vec<String>,
     /// Open the native service configuration page after the HTTP listener starts.
     #[arg(long)]
     pub open_ui: bool,
@@ -333,6 +336,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         args.host.is_loopback() || args.api_key.as_ref().is_some_and(|k| k.len() >= 16),
         "non-loopback binding requires an API key of at least 16 characters"
     );
+    ensure!(args.trusted_tool_template_sha256.len() <= 128 && args.trusted_tool_template_sha256.iter().all(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())), "invalid trusted template SHA-256 list");
     if let Some(n) = threads {
         ensure!((1..=1024).contains(&n), "invalid CPU worker count");
     }
@@ -783,6 +787,9 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                         "requested model is not loaded; select an exact catalogue ID with POST /api/models/load",
                     ),
                 );
+            }
+            if let Err(e) = loaded.template.check_tool_trust(&parsed, &server.args.trusted_tool_template_sha256) {
+                return json_response(stream, 403, &error_value(&e.to_string()));
             }
             let text = match loaded.template.render(&parsed) {
                 Ok(t) => t,
