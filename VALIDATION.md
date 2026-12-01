@@ -1,5 +1,25 @@
 # Nextora validation record
 
+## Learned Vulkan DSpark and sampling, 1 December 2026
+
+The completed CLI path includes a resident Vulkan drafter, resident target taps
+and bounded verification, stochastic residual acceptance, and per-request
+confidence calibration with measured latency adaptation. Local validation passed
+240 default and 243 all-feature Rust tests, nine explicitly executed software
+Vulkan tests, 20 learned CLI checks, 21 standard CLI checks and 30 HTTP checks.
+Both all-feature release executables built; strict converter/download tests and
+fixture/shader reproduction passed.
+
+The complete official BF16 drafter passed independent numerical comparison over
+2,127,104 logits with all 14 full-block argmax IDs equal. A separately scoped
+published-vocabulary tokenizer comparison passed 133,682 cases. These do not
+establish full pretrained target-pair/MiniCPM5 MoE quality or physical GPU speed.
+
+See the [dated completion record](docs/validation/dspark-vulkan-2026-12-01.md),
+[structured evidence](docs/validation/dspark-vulkan-2026-12-01.json),
+[complete learned CLI report](docs/validation/dspark-cli-2026-12-01.json) and
+[pretrained scope/reproduction](docs/validation/pretrained-parity-2026-12-01.md).
+
 ## Experimental performance lab, 30 November 2026
 
 The recovered feature branch passed 224 default and 227 all-feature Linux Rust
@@ -12,7 +32,8 @@ See the [complete validation record](docs/validation/performance-lab-2026-11-30.
 and [structured evidence](docs/validation/performance-lab-2026-11-30.json) for
 commands, checked source hashes, detailed coverage and limits. Pretrained-pair
 parity, Windows execution and physical RX 9070 XT/ROCm speed are unverified in
-this run; learned DSpark currently uses serial CPU/hybrid target verification.
+that historical run; learned DSpark used serial CPU/hybrid target verification
+before the 1 December completion above.
 
 ## Integrated model setup and Vulkan decode, 24 November 2026
 

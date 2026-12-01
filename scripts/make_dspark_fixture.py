@@ -84,13 +84,17 @@ def encode_metadata(kind, value):
     return struct.pack('<' + FORMATS[kind], value)
 
 
-def make_target():
+def make_target(output_scale=1.0):
     metadata, tensors = decode_gguf(build_fixture())
     metadata['qwen3.block_count'] = (4, 2)
     metadata['general.name'] = (8, 'Nextora synthetic two-layer DSpark target (untrained)')
     for name, values in list(tensors.items()):
         if name.startswith('blk.0.'):
             tensors[name.replace('blk.0.', 'blk.1.')] = values
+    if output_scale != 1.0:
+        metadata['general.name'] = (8, 'Nextora broad-distribution DSpark sampling target (untrained)')
+        dims, weights = tensors['output.weight']
+        tensors['output.weight'] = (dims, [float(v * output_scale) for v in weights])
     data, descriptors = bytearray(), bytearray()
     for name, (dims, values) in tensors.items():
         descriptors.extend(string(name) + u32(len(dims)) + b''.join(u64(i) for i in dims)
@@ -141,6 +145,17 @@ def bf16_variant(tensors, target_hash):
         payloads.append(aligned(raw))
     header = gguf_header(dict(CONFIG, dtype='bfloat16'), manifest, target_hash)
     return header + b''.join(payloads), decoded
+
+
+def f16_variant(tensors, target_hash):
+    """Encode IEEE F16 storage, then reference the independently decoded words."""
+    decoded, manifest, payloads = {}, {}, []
+    for name, (shape, values) in tensors.items():
+        raw = struct.pack('<' + 'e' * len(values), *values)
+        decoded[name] = (shape, list(struct.unpack('<' + 'e' * len(values), raw)))
+        manifest[name] = {'shape': shape, 'dtype': 'F16'}
+        payloads.append(aligned(raw))
+    return gguf_header(dict(CONFIG, dtype='float16'), manifest, target_hash) + b''.join(payloads), decoded
 
 
 def matvec(weights, vector):
@@ -289,6 +304,7 @@ def build():
     payload = b''.join(aligned(struct.pack('<' + 'f' * len(values), *values)) for _, values in tensors.values())
     draft = gguf_header(CONFIG, manifest, target_hash) + payload
     bf16_draft, bf16_tensors = bf16_variant(tensors, target_hash)
+    f16_draft, f16_tensors = f16_variant(tensors, target_hash)
     all_features = [random_values(f'target-features-{i}', CONFIG['hidden_size'], 0.6) for i in range(5)]
     initial = draft_reference(tensors, all_features[:3], 65, 4)
     appended = draft_reference(tensors, all_features, 66, 3)
@@ -320,8 +336,11 @@ def build():
         'bf16': {'description': 'Float64 equations over decoded BF16 stored weights; F32 input features',
                  'gguf_sha256': hashlib.sha256(bf16_draft).hexdigest(),
                  'initial': draft_reference(bf16_tensors, all_features[:3], 65, 4)},
+        'f16': {'description': 'Float64 equations over decoded IEEE F16 stored weights; F32 input features',
+                'gguf_sha256': hashlib.sha256(f16_draft).hexdigest(),
+                'initial': draft_reference(f16_tensors, all_features[:3], 65, 4)},
     }
-    return draft, target, bf16_draft, (json.dumps(reference, indent=2) + '\n').encode()
+    return draft, target, bf16_draft, f16_draft, (json.dumps(reference, indent=2) + '\n').encode()
 
 
 def main():
@@ -329,9 +348,12 @@ def main():
     parser.add_argument('output', type=Path, nargs='?', default=Path(__file__).resolve().parents[1] / 'tests/fixtures/tiny-dspark.gguf')
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
-    draft, target, bf16_draft, reference = build()
+    draft, target, bf16_draft, f16_draft, reference = build()
+    sampling_target, _, _ = make_target(output_scale=0.03)
     products = {args.output: draft, args.output.with_name(args.output.stem + '-target.gguf'): target,
                 args.output.with_name(args.output.stem + '-bf16.gguf'): bf16_draft,
+                args.output.with_name(args.output.stem + '-f16.gguf'): f16_draft,
+                args.output.with_name(args.output.stem + '-sampling-target.gguf'): sampling_target,
                 args.output.with_suffix('.reference.json'): reference}
     if args.check:
         for path, data in products.items():

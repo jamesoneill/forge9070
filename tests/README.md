@@ -29,18 +29,37 @@ python scripts/test-convert-dspark.py
 python scripts/test-benchmark-backends.py
 ```
 
-MiniCPM5 and DSpark use original untrained weights and independent float64
-equations. The DSpark manifest contains only pinned official configuration and
-tensor descriptors, with no pretrained payload. Feature-disabled tests check
-that experimental models cannot be admitted accidentally.
+Checked-in MiniCPM5 and DSpark models use original untrained weights and
+independent float64 equations. F32/F16/BF16 draft fixtures and a broad-distribution
+target cover GPU equations and stochastic generation. Feature-disabled tests
+check that experimental models cannot be admitted accidentally.
+
+Separately downloaded complete pretrained DSpark weights passed the optional
+CPU-versus-NumPy comparison; the published MiniCPM5 vocabulary was checked with
+an explicitly selected tokenizer rule. The
+[reproduction and scope record](../docs/validation/pretrained-parity-2026-12-01.md)
+distinguishes these from full pretrained-pair/model quality. No downloaded
+weight payload or user prompt is committed.
 
 With a configured software Vulkan ICD, explicitly run the ignored GPU tests:
 
 ```bash
 NEXTORA_VULKAN_TEST=1 cargo test --locked -p nextora-engine --all-features --lib sparse_flash -- --ignored --test-threads=1
 NEXTORA_VULKAN_TEST=1 cargo test --locked -p nextora-engine --all-features --lib speculative -- --ignored --test-threads=1
+NEXTORA_VULKAN_TEST=1 cargo test --locked -p nextora-engine --all-features --lib dspark_vulkan -- --ignored --test-threads=1
 ```
 
 These cover dispatch correctness, sparse masks/full Qwen4Exp trajectories,
 speculative rollback, compact/RAM KV, YaRN and cache growth. Software Vulkan
 does not establish physical GPU throughput. See [the lab](../docs/PERFORMANCE-LAB.md).
+
+Exercise the actual experimental CLI on either supported host OS:
+
+```bash
+cargo build --locked -p nextora-engine --all-features --profile test --bin nextora
+python scripts/validate-dspark.py --binary target/debug/nextora --output artifacts/dspark-cpu.json
+NEXTORA_VULKAN_TEST=1 python scripts/validate-dspark.py --binary target/debug/nextora --gpu --output artifacts/dspark-gpu.json
+```
+
+The GPU command requires a configured Vulkan ICD; the fixture validator explicitly
+permits software Vulkan. On Windows append `.exe` to the executable path.

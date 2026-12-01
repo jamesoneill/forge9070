@@ -1,0 +1,100 @@
+{
+  "date_utc": "2026-12-01",
+  "base_commit": "fe0ccbfd993271acbb4343b92cc604d18876f43c",
+  "working_tree_test": true,
+  "platform": "Linux x86_64",
+  "rust_toolchain": "1.100.0",
+  "reference": {
+    "source_model": "openbmb/MiniCPM5-1B",
+    "source_revision": "ac83f813ba7da263c51a9f3ec37c2072597e54af",
+    "tokenizer_json_sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+    "reference_implementation": "Hugging Face tokenizers from original published JSON",
+    "reference_version": "0.23.1",
+    "add_special_tokens": false,
+    "vocabulary_entries": 130560,
+    "base_vocabulary_entries": 130072,
+    "added_tokens": 510,
+    "cases": 133682,
+    "cases_sha256": "bc33dc2fdefdf09be77e96920378ae705616ce946557c93a1812ee19d7c3b444",
+    "scope": "published tokenizer configuration and native GGUF reconstruction; no model-weight inference",
+    "gguf_source_header_sha256": "c8a0081059549bf047904c05cf05eb1393a914bf784723a459261ddd291dfcfe",
+    "metadata_only_gguf_sha256": "3f010ae78040820f05958d22063d19e3117338f25b04bd436df8598c8f9bfa91",
+    "gguf_source_pre_tokenizer": "llama-bpe",
+    "metadata_tensor_count": 0
+  },
+  "published_gguf_header": {
+    "model": "openbmb/MiniCPM5-1B-GGUF",
+    "revision": "5385560dd3e232bcc3577fd9442c332cad2facbd",
+    "file": "MiniCPM5-1B-Q4_K_M.gguf",
+    "url": "https://huggingface.co/openbmb/MiniCPM5-1B-GGUF/resolve/5385560dd3e232bcc3577fd9442c332cad2facbd/MiniCPM5-1B-Q4_K_M.gguf",
+    "content_range": "bytes 0-8388607/688065920",
+    "source_bytes": 688065920
+  },
+  "source_tokenizer_options": {
+    "model": {
+      "type": "BPE",
+      "dropout": null,
+      "unk_token": "<unk>",
+      "continuing_subword_prefix": null,
+      "end_of_word_suffix": null,
+      "fuse_unk": false,
+      "byte_fallback": false,
+      "ignore_merges": false
+    },
+    "normalizer": null,
+    "pre_tokenizer": {
+      "type": "Sequence",
+      "pretokenizers": [
+        {
+          "type": "Split",
+          "pattern": {
+            "Regex": "\\p{N}{1,3}"
+          },
+          "behavior": "Isolated",
+          "invert": false
+        },
+        {
+          "type": "Split",
+          "pattern": {
+            "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+          },
+          "behavior": "Isolated",
+          "invert": false
+        },
+        {
+          "type": "ByteLevel",
+          "add_prefix_space": false,
+          "trim_offsets": true,
+          "use_regex": false
+        }
+      ]
+    }
+  },
+  "native_comparison": {
+    "automatic_bos_eos": false,
+    "cases": 133682,
+    "cases_sha256": "bc33dc2fdefdf09be77e96920378ae705616ce946557c93a1812ee19d7c3b444",
+    "decoding_mismatches": 0,
+    "encoding_mismatches": 0,
+    "engine_version": "0.2.1",
+    "gguf_metadata_sha256": "3f010ae78040820f05958d22063d19e3117338f25b04bd436df8598c8f9bfa91",
+    "mismatch_examples": [],
+    "passed": true,
+    "pre_tokenizer": "minicpm5",
+    "pre_tokenizer_override": "minicpm5",
+    "scope": "published full-vocabulary raw tokenizer parity; no model-weight inference",
+    "source_pre_tokenizer": "llama-bpe",
+    "vocabulary_entries": 130560
+  },
+  "scope": "Native minicpm5 rule tested against the published MiniCPM5-1B vocabulary and original tokenizer JSON; original dense GGUF llama-bpe label is preserved in the report and explicitly overridden only for this validation.",
+  "published_model_inference_verified": false,
+  "minicpm5_moe_tokenizer_identity_verified": false,
+  "unverified": [
+    "full MiniCPM5 MoE checkpoint execution",
+    "identity between the accessible dense-model tokenizer and unavailable MoE checkpoint metadata"
+  ],
+  "reproduction": [
+    "scripts/prepare_tokenizer_parity.py",
+    "crates/nextora-engine/examples/tokenizer_parity.rs"
+  ]
+}

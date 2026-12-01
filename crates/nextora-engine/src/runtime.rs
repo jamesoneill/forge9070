@@ -584,12 +584,39 @@ impl RuntimeModel {
         }
     }
     pub(crate) fn host_memory_plan(&self) -> &crate::memory::HostMemoryPlan { &self.host_plan }
+    pub(crate) fn vulkan_device(&self) -> Option<Arc<crate::vulkan::Device>> {
+        match &self.execution {
+            Execution::Vulkan(model) => model.shared_device().ok(),
+            _ => None,
+        }
+    }
+    pub(crate) fn target_tap_verification_mode(&self) -> Result<&'static str> {
+        ensure!(self.config().architecture == "qwen3", "DSpark target taps require dense ordinary Qwen3");
+        Ok(match &self.execution {
+            Execution::Vulkan(_) => "vulkan_recorded_token_block_with_taps",
+            Execution::Cpu(_) | Execution::Hybrid {..} => "serial_target_reference_with_taps",
+        })
+    }
     pub(crate) fn step_with_taps(&self, state: &mut RuntimeSequence, token: u32, layers: &[usize],
         project_output: bool, admit_experts: bool, output: &mut Step, taps: &mut Vec<f32>) -> Result<()> {
         match (&self.execution,state) {
             (Execution::Cpu(model) | Execution::Hybrid {model,..}, RuntimeSequence::Cpu(sequence)) =>
                 model.step_with_taps(sequence,token,layers,project_output,admit_experts,output,taps),
-            _ => bail!("learned DSpark target taps require explicit CPU or hybrid execution"),
+            (Execution::Vulkan(model), RuntimeSequence::Vulkan(sequence)) =>
+                model.step_with_taps(sequence,token,layers,project_output,output,taps),
+            _ => bail!("sequence belongs to another execution backend"),
+        }
+    }
+    pub(crate) fn verify_tokens_with_taps(
+        &self, state: &mut RuntimeSequence, tokens: &[u32], layers: &[usize],
+        outputs: &mut Vec<crate::model::TappedStep>,
+    ) -> Result<()> {
+        match (&self.execution, state) {
+            (Execution::Cpu(model) | Execution::Hybrid {model,..}, RuntimeSequence::Cpu(sequence)) =>
+                model.verify_tokens_with_taps(sequence,tokens,layers,outputs),
+            (Execution::Vulkan(model), RuntimeSequence::Vulkan(sequence)) =>
+                model.verify_tokens_with_taps(sequence,tokens,layers,outputs),
+            _ => bail!("sequence belongs to another execution backend"),
         }
     }
     pub fn future_ram_reserve_bytes(&self) -> u64 {

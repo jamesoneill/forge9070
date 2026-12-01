@@ -1,0 +1,164 @@
+{
+  "date_utc": "2026-12-01",
+  "status": "passed",
+  "base_commit": "fe0ccbfd993271acbb4343b92cc604d18876f43c",
+  "scope": "Completed native CPU/Vulkan DSpark CLI, stochastic acceptance and per-request confidence adaptation; independently checked trained drafter and published tokenizer corpus.",
+  "environment": {
+    "os": "Linux x86_64",
+    "rust": "1.100.0",
+    "gpu": "llvmpipe software Vulkan",
+    "physical_gpu_tested": false
+  },
+  "release": {
+    "all_features": true,
+    "engine_sha256": "e11be1eaa0ac1143227e1b4a8b608296aee19d2df3b81e9671d75216daad9a59",
+    "alias_sha256": "98844eaaa9170fbdbefd64270195284691a1252573e391c83c72cc57a3534b94",
+    "build_command": "CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release --locked -p nextora-engine -p nextora-cli --all-features"
+  },
+  "rust_suites": {
+    "default_rust": {
+      "passed": 240,
+      "failed": 0,
+      "ignored": 50,
+      "seconds": 0.46,
+      "log_sha256": "d76ab63ef7dcceb743e0800742156ad8b37bb0be4cff63a0e7506280d89382a3"
+    },
+    "all_features_rust": {
+      "passed": 243,
+      "failed": 0,
+      "ignored": 52,
+      "seconds": 0.44,
+      "log_sha256": "54342077962709f6b41998a760c1554159984397596f7e655eb2632704f400d8"
+    },
+    "learned_draft_gpu": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 17.29,
+      "log_sha256": "d96558494a0a9e07dd2af5bac16790b23663a0cf927ea718a6bcb7b1b7f3ef29",
+      "tests": [
+        "vulkan::dspark::tests::dspark_vulkan_budget_and_nonfinite_execution_fail_closed",
+        "vulkan::dspark::tests::dspark_vulkan_f32_f16_bf16_match_independent_backbone_and_heads",
+        "vulkan::dspark::tests::dspark_vulkan_selector_prefix_rollback_and_ownership_are_exact"
+      ]
+    },
+    "target_taps_gpu": {
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 29.21,
+      "log_sha256": "32e3efbd7a3803622db955210415096e9c92f01203d037b34427d9d2c8dda930",
+      "tests": [
+        "vulkan::resident::target_tap_gpu_tests::speculative_vulkan_target_taps_match_cpu_and_dense_greedy"
+      ]
+    },
+    "target_verifier_gpu": {
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 161.84,
+      "log_sha256": "6867bb14e9d01888fb9a5bdc9da8def7f7335e28ee576df22655923acdb50485",
+      "tests": [
+        "vulkan::resident::speculative_gpu_tests::speculative_maximum_block_preserves_yarn_and_growing_kv",
+        "vulkan::resident::speculative_gpu_tests::speculative_vulkan_block_matches_serial_and_rolls_back_exactly"
+      ]
+    },
+    "learned_generation_gpu": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 199.46,
+      "log_sha256": "b5b21256453769d41eada9f5777e8991c8474e4753adc449c741376be4e1d6e5",
+      "tests": [
+        "dspark::execution::gpu_integration_tests::speculative_dspark_cpu_and_gpu_drafts_match_gpu_target_greedy_baseline",
+        "dspark::execution::gpu_integration_tests::speculative_dspark_gpu_sampling_is_repeatable_and_serial_matches_block",
+        "dspark::execution::gpu_integration_tests::speculative_dspark_gpu_target_full32_acceptance_and_rejection_keep_exact_prefix"
+      ]
+    }
+  },
+  "cli": {
+    "standard_checks": 21,
+    "standard_status": "passed",
+    "learned_checks": 20,
+    "learned_status": "passed",
+    "learned_report": "dspark-cli-2026-12-01.json",
+    "learned_report_sha256": "130aa8be2f0c6146c82dd55410c6162caa929ff464bac24891916e178210e0ee"
+  },
+  "http": {
+    "checks": 30,
+    "status": "passed",
+    "scope": "Actual HTTP/SSE/model execution, sequence reuse, model switching and1/4active admission with cancellation/timeout; synthetic fixtures only"
+  },
+  "python": {
+    "converter_and_download_tests": 16,
+    "backend_evidence_tests": 6,
+    "concurrency_evidence_tests": 4,
+    "fixture_reproduction": "passed",
+    "syntax": "passed"
+  },
+  "sparse_shader": {
+    "reproduced": true,
+    "spirv_validation": "passed",
+    "sha256": "cd83295b14a732640a3e4d0da1bd2d5252443a6c8958bf32074aa2499bb250a9"
+  },
+  "pretrained_draft": {
+    "report": "dspark-pretrained-2026-12-01.json",
+    "sha256": "2770e298e363e5f8d832d81f340bf9bb649744215548fa002c675b5b5ab36d7e",
+    "passed": true,
+    "full_block_argmax_equal": 14,
+    "logit_elements": 2127104,
+    "maximum_logit_absolute_error": 5.883146293106378e-05,
+    "features": "synthetic",
+    "pretrained_target_pair_verified": false
+  },
+  "published_tokenizer": {
+    "report": "minicpm5-tokenizer-2026-12-01.json",
+    "sha256": "1930b25311ed4fa3d760e789adc395e11a28a3c3dfd375f0135ce0d5f37d38f6",
+    "cases": 133682,
+    "vocabulary_entries": 130560,
+    "encode_mismatches": 0,
+    "decode_mismatches": 0,
+    "scope": "MiniCPM5 rule explicitly selected against published dense1B vocabulary; MoE identity unverified"
+  },
+  "source_sha256": {
+    ".github/workflows/ci.yml": "a28ad806d8ebb7a704df66283aa1c95f078237d9077f1b4ee12b5703cee5e669",
+    "crates/nextora-engine/examples/tokenizer_parity.rs": "d38f67e13fb63000c992e2ad2ce4b3bcf9877d29cd126ac89eef5234eea58845",
+    "crates/nextora-engine/src/dspark.rs": "902384e241e22937a7df03174c0621b0a98499e5f7ec9f247eda12ed77c892c4",
+    "crates/nextora-engine/src/dspark_generation.rs": "53598da247671d3a7beea290c665db36bae847832c120116557ca801fcb665ce",
+    "crates/nextora-engine/src/dspark_gpu_integration_tests.rs": "4ee98bd1b6d50e7ef2a0a2d4d6ecc02669f049db991a94ddd9ddfad9bb1c4de9",
+    "crates/nextora-engine/src/dspark_policy.rs": "c57890ae78dbe9f31f4a7f421771d477e3f44c24a73a41341999f938b6dccead",
+    "crates/nextora-engine/src/dspark_pretrained_tests.rs": "83230afa4e1d2f69767a6f7da17b55dd292e0a58ac6fe8aadf8f66d9c19f3367",
+    "crates/nextora-engine/src/lib.rs": "2197484d7e9950bd92fe0596b6a565855468dbfcb13b37e717c2cd718500a903",
+    "crates/nextora-engine/src/model.rs": "e868bf43136ecf6f258e0c6d4fab699a139af04668ed52f46658c2b2933c20db",
+    "crates/nextora-engine/src/runtime.rs": "b8b56a2df87f5ad2d9f5f5f18f925756801c9a498f6fff4f6a617ce0d2f77767",
+    "crates/nextora-engine/src/speculative_sampling.rs": "dc0cb7d9486e8b728454d007c9bf2be283504cfb77eddbcc146ff53a3ea6f60f",
+    "crates/nextora-engine/src/target_tap_tests.rs": "c74fa78a482399cbaeffc8acfd120ae5aec5d21d7d7ea236eca0a9742777e892",
+    "crates/nextora-engine/src/vulkan/dspark.rs": "522b06d0194876fb80d69db0c14faf461a6dfb506d96e6c5fae97a363bafff46",
+    "crates/nextora-engine/src/vulkan/dspark_gpu_tests.rs": "b796d2bc32fc45f7925e8b1f455c5a9d2cb6c24c4019664c3dd036a9ba3efcf0",
+    "crates/nextora-engine/src/vulkan/facade.rs": "8a1150f4dae94967bac1f4d29dfa972bd929d13ca6b600e03db9983a7b181579",
+    "crates/nextora-engine/src/vulkan/mod.rs": "44dff71533763a8c3dcee242e4386da5a241e3e20ad314ee2ff44038dcf4452e",
+    "crates/nextora-engine/src/vulkan/resident.rs": "a8574e0e2d89345df9f1811588e72a0574e2761fed1e5515359be33c654a24d9",
+    "crates/nextora-engine/src/vulkan/speculative_gpu_tests.rs": "b9f00befe0da08b6ca18549261ea46878dab9a13644c63f33b597b153562b573",
+    "crates/nextora-engine/src/vulkan/target_tap_gpu_tests.rs": "d14fa471d53113f392c123879c08b8c4411b1206d164a781ebbb2a1eaa35ad5b",
+    "scripts/fetch_dspark_validation.py": "eb2004b0fc62e5fae6965759a1db4794f55232567429a03a372ca7761f485d09",
+    "scripts/make_dspark_fixture.py": "13742da1bf9b35e76579f48529bc4d7ebe0b215a8ebd93be1acdcc47e9b9f848",
+    "scripts/prepare_tokenizer_parity.py": "90676134893e531c5d534ff649e45767d1316c8986ddcdb8b1e82c3c1e322995",
+    "scripts/reference_pretrained_dspark.py": "eb6c71f20a16020f8ae508f0fbba2f49045d9b5a0ba36503f0f6ca45a7ee6628",
+    "scripts/test-convert-dspark.py": "596da6751f5cc38ef0a4e5105506f24cb6ac04507902c3a62e7d538bef3753c5",
+    "scripts/validate-dspark.py": "f48cf6fe21a7347a051e7d246c407fccb4ce46a975205f761f890f3533c352ee",
+    "tests/fixtures/tiny-dspark-f16.gguf": "4d47806be4b4a1e859d2e6e4484f48f197a7e1988a86fd5558f2a3f8a51d6f7f",
+    "tests/fixtures/tiny-dspark-sampling-target.gguf": "c7e7285719c9700d14c7e8ea5e4249a8015b61da69b598fbfc8c44bf5e4e5bc2"
+  },
+  "ci": {
+    "previous_head_run": 46434561582,
+    "previous_head_result": "success on hosted Linux and Windows",
+    "new_revision_result": "See current PR checks; not inferred from an earlier commit"
+  },
+  "limits": [
+    "No full pretrained MiniCPM5 MoE inference",
+    "No matching pretrained Qwen3 target/DSpark pair inference or language-quality acceptance",
+    "No physical RX9070XT or ROCm performance measurement",
+    "Confidence calibration is per request; no global production request scheduler",
+    "CLI experiments remain explicit and do not change ordinary HTTP serving"
+  ]
+}

@@ -169,13 +169,23 @@ jobs:
         run: |
           cargo test --locked -p nextora-engine --lib software_vulkan -- --ignored --test-threads=1
           cargo test --locked -p nextora-engine --lib compact_kv_ -- --include-ignored --test-threads=1
-      - name: Check experimental sparse attention and speculative verification
+      - name: Check experimental sparse attention, learned DSpark and speculative verification
         if: runner.os == 'Linux'
         env:
           NEXTORA_VULKAN_TEST: '1'
         run: |
           cargo test --locked -p nextora-engine --all-features --lib sparse_flash -- --ignored --test-threads=1
           cargo test --locked -p nextora-engine --all-features --lib speculative -- --ignored --test-threads=1
+          cargo test --locked -p nextora-engine --all-features --lib dspark_vulkan -- --ignored --test-threads=1
+      - name: Build experimental CLI and check learned generation commands
+        run: |
+          cargo build --locked -p nextora-engine --all-features --profile test --bin nextora
+          python scripts/validate-dspark.py --binary target/debug/${{ matrix.executable }} --output artifacts/ci-dspark-cpu.json
+      - name: Check resident learned DSpark CLI
+        if: runner.os == 'Linux'
+        env:
+          NEXTORA_VULKAN_TEST: '1'
+        run: python scripts/validate-dspark.py --binary target/debug/nextora --gpu --output artifacts/ci-dspark-gpu.json
       - name: Check Vulkan HTTP concurrency correctness
         if: runner.os == 'Linux'
         env:

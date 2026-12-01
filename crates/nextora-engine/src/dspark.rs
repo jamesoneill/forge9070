@@ -1,9 +1,9 @@
-//! Native reference implementation of the vanilla Qwen3 DSpark draft model.
+//! Native CPU and resident Vulkan implementation of vanilla Qwen3 DSpark.
 //!
 //! Equations follow the public DeepSpec model and evaluation contracts. This
-//! independent implementation uses the engine's GGUF reader and scalar model
-//! operations. Its target verification is serial exact greedy CPU/hybrid
-//! execution. No pretrained parity or hardware speedup is implied.
+//! independent implementation uses the engine's GGUF reader and native kernels,
+//! bounded target taps, and greedy or distribution-preserving acceptance.
+//! Component parity does not imply full pretrained-pair or hardware speed parity.
 use crate::{
     gguf::{Gguf, Value as GgufValue},
     math,
@@ -19,50 +19,50 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct Config {
-    architectures: Vec<String>,
-    model_type: String,
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_target_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    vocab_size: usize,
-    block_size: usize,
-    mask_token_id: u32,
-    target_layer_ids: Vec<usize>,
-    markov_rank: usize,
-    markov_head_type: String,
-    enable_confidence_head: bool,
+pub(crate) struct Config {
+    pub(crate) architectures: Vec<String>,
+    pub(crate) model_type: String,
+    pub(crate) hidden_size: usize,
+    pub(crate) intermediate_size: usize,
+    pub(crate) num_hidden_layers: usize,
+    pub(crate) num_target_layers: usize,
+    pub(crate) num_attention_heads: usize,
+    pub(crate) num_key_value_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) block_size: usize,
+    pub(crate) mask_token_id: u32,
+    pub(crate) target_layer_ids: Vec<usize>,
+    pub(crate) markov_rank: usize,
+    pub(crate) markov_head_type: String,
+    pub(crate) enable_confidence_head: bool,
     #[serde(default)]
-    confidence_head_with_markov: Option<bool>,
-    rms_norm_eps: f32,
-    max_position_embeddings: usize,
-    hidden_act: String,
-    layer_types: Vec<String>,
+    pub(crate) confidence_head_with_markov: Option<bool>,
+    pub(crate) rms_norm_eps: f32,
+    pub(crate) max_position_embeddings: usize,
+    pub(crate) hidden_act: String,
+    pub(crate) layer_types: Vec<String>,
     #[serde(default)]
-    attention_bias: bool,
+    pub(crate) attention_bias: bool,
     #[serde(default)]
-    mlp_bias: bool,
+    pub(crate) mlp_bias: bool,
     #[serde(default)]
-    use_sliding_window: bool,
+    pub(crate) use_sliding_window: bool,
     #[serde(default)]
-    tie_word_embeddings: bool,
+    pub(crate) tie_word_embeddings: bool,
     #[serde(default)]
-    sliding_window: Option<usize>,
+    pub(crate) sliding_window: Option<usize>,
     #[serde(default)]
-    attention_dropout: f32,
+    pub(crate) attention_dropout: f32,
     #[serde(default)]
-    rope_theta: Option<f32>,
+    pub(crate) rope_theta: Option<f32>,
     #[serde(default)]
-    rope_parameters: Option<Value>,
+    pub(crate) rope_parameters: Option<Value>,
     #[serde(default)]
-    rope_scaling: Option<Value>,
+    pub(crate) rope_scaling: Option<Value>,
 }
 impl Config {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.architectures == ["Qwen3DSparkModel"] && self.model_type == "qwen3",
             "expected Qwen3DSparkModel architecture"
@@ -170,13 +170,13 @@ impl Config {
         ensure!(theta.is_finite() && theta > 0.0, "invalid DSpark RoPE base");
         Ok(theta)
     }
-    fn kv_width(&self) -> usize {
+    pub(crate) fn kv_width(&self) -> usize {
         self.num_key_value_heads * self.head_dim
     }
-    fn query_width(&self) -> usize {
+    pub(crate) fn query_width(&self) -> usize {
         self.num_attention_heads * self.head_dim
     }
-    fn tap_width(&self) -> usize {
+    pub(crate) fn tap_width(&self) -> usize {
         self.target_layer_ids.len() * self.hidden_size
     }
 }
@@ -185,6 +185,7 @@ struct MemoryPlan {
     mapped_weight_page_allowance_bytes: u64,
     context_cache_capacity_bytes: u64,
     scratch_and_vectors_reserve_bytes: u64,
+    sampling_staging_reserve_bytes: u64,
     total_draft_reserve_bytes: u64,
     budget_bytes: u64,
     retains_full_target_features: bool,
@@ -206,6 +207,13 @@ fn planned_memory(
     let layers = c.num_hidden_layers as u128;
     let cells = context as u128 + b;
     let cache = cells * kv * 2 * layers * 4;
+    // The 16*B*V bytes below cover retained F64 proposal distributions plus
+    // optional captured F32 head rows. Reserve another 24*V bytes for the
+    // simultaneously live head/readback, target/residual probabilities and
+    // top-k/top-p sort workspace, including B=1. This is conservative for
+    // greedy execution too; changing sampling never escapes the user cap.
+    let sampling_staging = 24 * c.vocab_size as u128
+        + crate::speculative::MAX_DRAFT_TOKENS as u128 * std::mem::size_of::<Vec<f64>>() as u128;
     let scratch = (b
         * (16 * h
             + 4 * q
@@ -216,7 +224,8 @@ fn planned_memory(
         + cells * (c.num_attention_heads as u128 + 16)
         + (8 * h + 2 * kv + 2 * c.head_dim as u128) * layers
         + 2 * c.tap_width() as u128)
-        * 4;
+        * 4
+        + sampling_staging;
     let total = u64::try_from(mapped_bytes as u128 + cache + scratch)
         .context("draft memory reservation overflow")?;
     ensure!(
@@ -227,6 +236,7 @@ fn planned_memory(
         mapped_weight_page_allowance_bytes: mapped_bytes as u64,
         context_cache_capacity_bytes: u64::try_from(cache)?,
         scratch_and_vectors_reserve_bytes: u64::try_from(scratch)?,
+        sampling_staging_reserve_bytes: u64::try_from(sampling_staging)?,
         total_draft_reserve_bytes: total,
         budget_bytes: budget,
         retains_full_target_features: false,
@@ -299,6 +309,7 @@ struct Draft {
     rope: Vec<f32>,
     target_tokenizer: String,
     owner: Arc<()>,
+    gpu: Option<crate::vulkan::dspark::GpuDraft>,
 }
 struct State {
     owner: Arc<()>,
@@ -306,9 +317,13 @@ struct State {
     context: usize,
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
+    gpu: Option<crate::vulkan::dspark::GpuState>,
 }
 impl State {
     fn capacity_bytes(&self) -> usize {
+        if let Some(gpu) = &self.gpu {
+            return gpu.capacity_bytes();
+        }
         self.keys
             .iter()
             .chain(&self.values)
@@ -317,11 +332,12 @@ impl State {
     }
 }
 #[cfg_attr(not(test), allow(dead_code))]
-struct Proposal {
-    tokens: Vec<u32>,
-    confidence_logits: Vec<f32>,
-    hidden: Vec<Vec<f32>>,
-    logits: Vec<Vec<f32>>,
+#[derive(Default)]
+pub(crate) struct Proposal {
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) confidence_logits: Vec<f32>,
+    pub(crate) hidden: Vec<Vec<f32>>,
+    pub(crate) logits: Vec<Vec<f32>>,
 }
 impl Draft {
     fn from_gguf(source: Arc<Gguf>, context: usize, budget: u64) -> Result<Self> {
@@ -471,13 +487,61 @@ impl Draft {
             rope,
             target_tokenizer,
             owner: Arc::new(()),
+            gpu: None,
         })
+    }
+    fn vulkan_host_staging_bytes(&self) -> Result<u64> {
+        let maximum =
+            self.source
+                .tensors
+                .values()
+                .try_fold(0u64, |maximum, tensor| -> Result<u64> {
+                    let bytes = if tensor.dims.len() == 1 {
+                        tensor.dims[0]
+                            .checked_mul(4)
+                            .context("draft upload vector size overflow")?
+                    } else {
+                        u64::try_from(tensor.byte_len)?
+                    };
+                    Ok(maximum.max(bytes))
+                })?;
+        Ok(maximum.min(16 * 1024 * 1024))
+    }
+    fn enable_vulkan(&mut self, context: usize, device: Arc<crate::vulkan::Device>) -> Result<()> {
+        ensure!(
+            self.gpu.is_none(),
+            "draft Vulkan execution is already enabled"
+        );
+        self.gpu = Some(crate::vulkan::dspark::GpuDraft::load(
+            Arc::clone(&self.source),
+            self.config.clone(),
+            context,
+            device,
+            self.rope.clone(),
+        )?);
+        Ok(())
+    }
+    fn execution_report(&self) -> Value {
+        self.gpu.as_ref().map_or_else(
+            || json!({"backend":"native_cpu_reference","cpu_projection_fallbacks":0}),
+            |gpu| gpu.report(),
+        )
     }
     fn memory_plan(&self, context: usize, budget: u64) -> Result<MemoryPlan> {
         planned_memory(&self.config, self.source.mapped_bytes(), context, budget)
     }
     fn new_state(&self, context: usize, budget: u64) -> Result<State> {
         self.memory_plan(context, budget)?;
+        if let Some(gpu) = &self.gpu {
+            return Ok(State {
+                owner: self.owner.clone(),
+                position: 0,
+                context,
+                keys: Vec::new(),
+                values: Vec::new(),
+                gpu: Some(gpu.new_state(context)?),
+            });
+        }
         let capacity = context
             .checked_add(self.config.block_size)
             .and_then(|n| n.checked_mul(self.config.kv_width()))
@@ -501,13 +565,17 @@ impl Draft {
             context,
             keys,
             values,
+            gpu: None,
         })
     }
     fn validate_target(&self, target: &RuntimeModel, context: usize) -> Result<()> {
         ensure!(
             target.config().architecture == "qwen3"
-                && matches!(target.backend(), Backend::Cpu | Backend::Hybrid),
-            "learned DSpark requires a dense Qwen3 target on explicit CPU or hybrid"
+                && matches!(
+                    target.backend(),
+                    Backend::Cpu | Backend::Hybrid | Backend::Vulkan
+                ),
+            "learned DSpark requires an ordinary dense Qwen3 target"
         );
         ensure!(
             target.config().embedding_length == self.config.hidden_size
@@ -544,6 +612,15 @@ impl Draft {
             state.position < state.context && taps.len() == self.config.tap_width(),
             "target feature row exceeds draft context or geometry"
         );
+        if let Some(gpu) = &mut state.gpu {
+            self.gpu
+                .as_ref()
+                .context("GPU state belongs to a CPU draft")?
+                .append_target(gpu, taps)?;
+            state.position += 1;
+            return Ok(());
+        }
+        ensure!(self.gpu.is_none(), "CPU state belongs to a GPU draft");
         let c = &self.config;
         let mut projected = vec![0.0; c.hidden_size];
         let mut normalized = vec![0.0; c.hidden_size];
@@ -583,6 +660,7 @@ impl Draft {
         state.position += 1;
         Ok(())
     }
+    #[cfg(test)]
     fn propose(
         &self,
         state: &mut State,
@@ -590,6 +668,17 @@ impl Draft {
         limit: usize,
         threshold: f32,
         capture: bool,
+    ) -> Result<Proposal> {
+        self.propose_with_selector(state, anchor, limit, threshold, capture, runtime::greedy)
+    }
+    fn propose_with_selector(
+        &self,
+        state: &mut State,
+        anchor: u32,
+        limit: usize,
+        threshold: f32,
+        capture: bool,
+        mut select: impl FnMut(&[f32]) -> Result<u32>,
     ) -> Result<Proposal> {
         ensure!(
             Arc::ptr_eq(&self.owner, &state.owner),
@@ -613,6 +702,14 @@ impl Draft {
                 .is_some_and(|n| n <= c.max_position_embeddings),
             "full fixed draft block exceeds position limit"
         );
+        if let Some(gpu) = &mut state.gpu {
+            return self
+                .gpu
+                .as_ref()
+                .context("GPU state belongs to a CPU draft")?
+                .propose(gpu, anchor, limit, threshold, capture, &mut select);
+        }
+        ensure!(self.gpu.is_none(), "CPU state belongs to a GPU draft");
         let prefix = state.position * c.kv_width();
         let result = (|| -> Result<Proposal> {
             let mut hidden = Vec::new();
@@ -739,7 +836,11 @@ impl Draft {
                         permitted = permitted.min(index);
                     }
                 }
-                previous = runtime::greedy(&logits)?;
+                previous = select(&logits)?;
+                ensure!(
+                    (previous as usize) < c.vocab_size,
+                    "draft selector returned a token outside vocabulary"
+                );
                 proposal.tokens.push(previous);
                 if capture {
                     proposal.hidden.push(normalized);
@@ -757,6 +858,22 @@ impl Draft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftBackend {
+    Auto,
+    Cpu,
+    Vulkan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verification {
+    Auto,
+    Serial,
+    Block,
+}
+
 #[derive(Args)]
 pub struct DsparkArgs {
     /// Bound ordinary dense Qwen3 target GGUF.
@@ -765,6 +882,9 @@ pub struct DsparkArgs {
     /// Experimental DSpark GGUF produced by scripts/convert_dspark.py.
     #[arg(long)]
     pub draft: PathBuf,
+    /// Auto uses resident Vulkan with a Vulkan target, otherwise the CPU reference.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub draft_backend: DraftBackend,
     #[command(flatten)]
     pub backend: BackendArgs,
     #[arg(long, default_value_t = 4096)]
@@ -779,6 +899,23 @@ pub struct DsparkArgs {
     /// Keep only the leading proposals whose confidence meets this threshold.
     #[arg(long, default_value_t = 0.0)]
     pub confidence_threshold: f32,
+    /// Adaptive calibrates confidence and profiles verification costs within this request.
+    #[arg(long, value_enum, default_value = "fixed")]
+    pub confidence_policy: crate::dspark_policy::ConfidencePolicy,
+    /// Auto batches a resident Vulkan target, or any target with adaptive confidence.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub verification: Verification,
+    /// Zero is exact greedy decoding; positive values enable speculative sampling.
+    #[arg(long, default_value_t = 0.0)]
+    pub temperature: f64,
+    #[arg(long, default_value_t = 1.0)]
+    pub top_p: f64,
+    /// Zero retains the full vocabulary before top-p filtering.
+    #[arg(long, default_value_t = 0)]
+    pub top_k: usize,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Compare exact token IDs with ordinary greedy decoding (temperature must be zero).
     #[arg(long)]
     pub verify_baseline: bool,
 }
@@ -793,6 +930,9 @@ struct Statistics {
     position_limit_fallbacks: usize,
     draft_seconds: f64,
     cache_append_seconds: f64,
+    verification_blocks: usize,
+    verification_seconds: f64,
+    rolled_back_target_tokens: usize,
 }
 #[derive(Serialize)]
 struct Generation {
@@ -803,7 +943,10 @@ struct Generation {
     statistics: Statistics,
     draft_cache_capacity_bytes: usize,
     draft_cache_initialized_tokens: usize,
+    confidence_policy: Value,
+    target_verification: &'static str,
 }
+#[cfg(test)]
 fn generate(
     model: &RuntimeModel,
     draft: &Draft,
@@ -824,6 +967,7 @@ fn generate(
         },
     )
 }
+#[cfg(test)]
 fn generate_with_proposal(
     model: &RuntimeModel,
     draft: &Draft,
@@ -957,17 +1101,18 @@ fn generate_with_proposal(
         statistics,
         draft_cache_capacity_bytes: state.capacity_bytes(),
         draft_cache_initialized_tokens: state.position,
+        confidence_policy: json!({"policy":"fixed_reference","threshold":threshold}),
+        target_verification: "serial_exact_greedy_reference",
     })
 }
 pub fn run(args: DsparkArgs) -> Result<Value> {
+    use crate::dspark_policy::ConfidencePolicy;
+    use crate::speculative_sampling::Sampling;
     ensure!(
         cfg!(feature = "experimental-dspark"),
         "dspark-generate requires --features experimental-dspark"
     );
-    ensure!(
-        matches!(args.backend.selected()?, Backend::Cpu | Backend::Hybrid),
-        "learned DSpark requires explicit --backend cpu or hybrid; resident GPU target taps are not implemented"
-    );
+    args.backend.selected()?;
     ensure!(
         args.ctx > 0 && args.max_tokens > 0,
         "context and output limit must be positive"
@@ -976,47 +1121,137 @@ pub fn run(args: DsparkArgs) -> Result<Value> {
         args.confidence_threshold.is_finite() && (0.0..=1.0).contains(&args.confidence_threshold),
         "confidence threshold must be finite in [0,1]"
     );
+    let sampling = Sampling {
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+    };
+    sampling.validate()?;
+    ensure!(
+        !args.verify_baseline || sampling.is_greedy(),
+        "--verify-baseline compares exact greedy token IDs and requires --temperature 0"
+    );
+    ensure!(
+        args.confidence_policy != ConfidencePolicy::Adaptive
+            || args.verification != Verification::Serial,
+        "adaptive confidence requires --verification auto or block"
+    );
     let budget = u64::try_from(args.draft_ram_mib)?
         .checked_mul(1024 * 1024)
         .context("draft RAM budget overflow")?;
     let prompt_text = crate::speculative::read_prompt(&args.prompt)?;
     let begin = Instant::now();
     let model = RuntimeModel::load(&args.model, args.ctx, &args.backend)?;
+    let block_verification = match args.verification {
+        Verification::Auto => {
+            model.backend() == Backend::Vulkan
+                || args.confidence_policy == ConfidencePolicy::Adaptive
+        }
+        Verification::Block => true,
+        Verification::Serial => false,
+    };
+    let gpu_draft = match args.draft_backend {
+        DraftBackend::Auto => model.backend() == Backend::Vulkan,
+        DraftBackend::Cpu => false,
+        DraftBackend::Vulkan => true,
+    };
+    ensure!(
+        !gpu_draft || model.backend() == Backend::Vulkan,
+        "resident Vulkan draft requires a resident --backend vulkan target so both share one allocation budget"
+    );
+    let source = Arc::new(Gguf::open(&args.draft)?);
+    let draft_config: Config = serde_json::from_str(
+        source
+            .meta
+            .get("nextora_dspark.config_json")
+            .and_then(GgufValue::as_str)
+            .context("draft config JSON is missing")?,
+    )?;
+    draft_config.validate()?;
+    // Serial verification can retain its accepted rows until cache commit too.
+    let verification_rows = draft_config.block_size;
+    let payload = u64::try_from(crate::model::target_tap_block_bytes(
+        model.config(),
+        verification_rows,
+        &draft_config.target_layer_ids,
+        true,
+    )?)?;
+    // A resident target retains a bounded readback buffer as well as returned
+    // host rows. Include both, plus vector headers, before admitting the draft.
+    let verification_host_reserve = payload
+        .checked_mul(if model.backend() == Backend::Vulkan {
+            2
+        } else {
+            1
+        })
+        .and_then(|n| {
+            n.checked_add(
+                (verification_rows * std::mem::size_of::<crate::model::TappedStep>()) as u64,
+            )
+        })
+        .context("target verification host reserve overflow")?;
     let host = model.host_memory_plan();
-    let preserved = host
+    let preserved_target = host
         .os_margin_bytes
         .checked_add(host.dense_page_allowance_bytes)
         .and_then(|n| n.checked_add(host.state_reserve_bytes))
         .and_then(|n| n.checked_add(host.expert_cache_capacity_bytes as u64))
         .context("target RAM reserve overflow")?;
+    let preserved = preserved_target
+        .checked_add(verification_host_reserve)
+        .context("target verification RAM reserve overflow")?;
     let available = crate::memory::available_memory()?;
     let available_draft = available
         .checked_sub(preserved)
-        .context("available RAM cannot preserve the target and OS reserves")?;
-    let draft = Draft::from_gguf(
-        Arc::new(Gguf::open(&args.draft)?),
-        args.ctx,
-        budget.min(available_draft),
-    )?;
+        .context("available RAM cannot preserve the target, verification and OS reserves")?;
+    let mut draft = Draft::from_gguf(source, args.ctx, budget.min(available_draft))?;
     draft.validate_target(&model, args.ctx)?;
     let plan = draft.memory_plan(args.ctx, budget)?;
+    let staging = if gpu_draft {
+        draft.vulkan_host_staging_bytes()?
+    } else {
+        0
+    };
+    ensure!(
+        plan.total_draft_reserve_bytes
+            .checked_add(staging)
+            .is_some_and(|n| n <= budget),
+        "draft weights, cache, scratch and upload staging exceed --draft-ram-mib"
+    );
     ensure!(
         preserved
-            .checked_add(plan.total_draft_reserve_bytes)
+            .checked_add(staging)
+            .and_then(|n| n.checked_add(plan.total_draft_reserve_bytes))
             .is_some_and(|n| n <= available),
-        "draft reservation would consume target or OS reserves"
+        "draft reservation or upload staging would consume target, verification or OS reserves"
     );
+    if gpu_draft {
+        draft.enable_vulkan(
+            args.ctx,
+            model
+                .vulkan_device()
+                .context("resident Vulkan target device is unavailable")?,
+        )?;
+    }
     let load_seconds = begin.elapsed().as_secs_f64();
     let prompt = model.tokenizer.encode(&prompt_text)?;
-    let result = generate(
+    let result = execution::generate_configured(
         &model,
         &draft,
         &prompt,
         args.max_tokens,
         budget,
-        args.confidence_threshold,
+        execution::Options {
+            sampling,
+            seed: args.seed,
+            policy: args.confidence_policy,
+            threshold: args.confidence_threshold,
+            block_verification,
+        },
     )?;
     let runtime_report = model.report();
+    // Freeze both views of the shared device before an optional baseline run.
+    let draft_execution = draft.execution_report();
     let ordinary = if args.verify_baseline {
         Some(crate::speculative::baseline(
             &model,
@@ -1026,25 +1261,40 @@ pub fn run(args: DsparkArgs) -> Result<Value> {
     } else {
         None
     };
-    let baseline_report=ordinary.as_ref().map(|baseline|json!({
+    let baseline_report = ordinary.as_ref().map(|baseline|json!({
         "greedy_tokens_equal":baseline.token_ids==result.token_ids && baseline.finish_reason==result.finish_reason,
-        "token_ids":baseline.token_ids,"finish_reason":baseline.finish_reason,"prefill_seconds":baseline.prefill_seconds,
-        "decode_seconds":baseline.decode_seconds,"measurement":"follow-up sequence; correctness check, not a controlled performance comparison"
+        "token_ids":baseline.token_ids,"finish_reason":baseline.finish_reason,
+        "prefill_seconds":baseline.prefill_seconds,"decode_seconds":baseline.decode_seconds,
+        "measurement":"follow-up sequence; correctness check, not a controlled performance comparison"
     }));
-    Ok(
-        json!({"engine":crate::ENGINE_ID,"version":crate::ENGINE_VERSION,"experimental":true,
-        "method":"dspark_qwen3_vanilla","draft_execution":"native_cpu_reference","target_backend":model.backend(),
-        "target_verification":"serial_exact_greedy_no_rejected_token_execution","sampling":"greedy_only",
-        "confidence_policy":"fixed_threshold_prefix","confidence_threshold":args.confidence_threshold,
-        "config":draft.config,"model":args.model,"draft":args.draft,"bound_target_tokenizer_sha256":draft.target_tokenizer,
-        "prompt_tokens":prompt.len(),"generated_tokens":result.token_ids.len(),"text":model.tokenizer.decode(&result.token_ids)?,
-        "generation":result,"baseline":baseline_report,"draft_memory_plan":plan,"post_load_available_ram_bytes":available,
-        "preserved_target_and_os_reserve_bytes":preserved,"load_seconds":load_seconds,"runtime":runtime_report,
-        "pretrained_model_parity_verified":false,"hardware_performance_verified":false,
-        "scope":"Native vanilla Qwen3 DSpark backbone/Markov/confidence reference. No resident learned draft graph, stochastic acceptance, calibrated load-aware policy or speed claim."}),
-    )
+    Ok(json!({
+        "engine":crate::ENGINE_ID,"version":crate::ENGINE_VERSION,"experimental":true,
+        "method":"dspark_qwen3_vanilla","draft_execution":draft_execution,
+        "target_backend":model.backend(),"target_verification":result.target_verification,
+        "sampling":{"parameters":sampling,"seed":args.seed,
+            "acceptance":if sampling.is_greedy() {"exact_greedy"} else {"min(1,p/q); rejection samples normalized positive(p-q)"},
+            "random_streams":"separate SplitMix64 proposal and target/acceptance streams",
+            "reproducibility":"fixed policy and identical numerical execution; adaptive timing can change the random draw schedule"},
+        "confidence_policy":result.confidence_policy,"config":draft.config,
+        "model":args.model,"draft":args.draft,"bound_target_tokenizer_sha256":draft.target_tokenizer,
+        "prompt_tokens":prompt.len(),"generated_tokens":result.token_ids.len(),
+        "text":model.tokenizer.decode(&result.token_ids)?,"generation":result,"baseline":baseline_report,
+        "draft_memory_plan":plan,"draft_upload_host_staging_bytes":staging,
+        "target_verification_host_reserve_bytes":verification_host_reserve,
+        "post_load_available_ram_bytes":available,"preserved_target_and_os_reserve_bytes":preserved_target,
+        "load_seconds":load_seconds,"runtime":runtime_report,
+        "pretrained_target_and_draft_pair_parity_verified":false,"hardware_performance_verified":false,
+        "scope":"Native vanilla Qwen3 DSpark with CPU or resident Vulkan draft, bounded target taps, exact greedy or distribution-preserving sampling, and per-request confidence calibration/latency adaptation. No global multi-request scheduler or physical-GPU speed claim."
+    }))
 }
+
+#[path = "dspark_generation.rs"]
+mod execution;
 
 #[cfg(test)]
 #[path = "dspark_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dspark_pretrained_tests.rs"]
+mod pretrained_tests;

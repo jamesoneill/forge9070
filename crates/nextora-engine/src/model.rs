@@ -22,6 +22,10 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[cfg(test)]
+#[path = "target_tap_tests.rs"]
+pub(crate) mod target_tap_tests;
+
 /// Matrix projection boundary used by the CPU and explicit hybrid Vulkan paths.
 /// Implementations may retain immutable tensors using Tensor::cache_key().
 pub trait MatvecExecutor: Send + Sync + std::fmt::Debug {
@@ -290,6 +294,36 @@ pub struct Step {
     pub logits: Vec<f32>,
     /// Final RMS-normalized residual used as the input to the language-model head.
     pub hidden: Vec<f32>,
+}
+
+/// A target output and its requested post-block residuals. Taps are concatenated
+/// in the caller's strictly increasing layer order, before final RMS normalization.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TappedStep {
+    pub output: Step,
+    pub taps: Vec<f32>,
+}
+
+pub(crate) fn target_tap_width(config: &Config, layers: &[usize]) -> Result<usize> {
+    ensure!(config.architecture == "qwen3", "DSpark target taps require dense ordinary Qwen3");
+    ensure!(
+        !layers.is_empty() && layers.len() <= 16
+            && layers.iter().all(|&i| i < config.block_count)
+            && layers.windows(2).all(|ids| ids[0] < ids[1]),
+        "target tap layers must be strictly increasing valid block indices (maximum 16)"
+    );
+    layers.len().checked_mul(config.embedding_length).context("target tap width overflow")
+}
+
+pub(crate) fn target_tap_block_bytes(
+    config: &Config, tokens: usize, layers: &[usize], project_output: bool,
+) -> Result<usize> {
+    let taps = target_tap_width(config, layers)?;
+    let embedding = taps.checked_add(if project_output { config.embedding_length } else { 0 })
+        .context("target tap output width overflow")?;
+    crate::speculative::check_block_size(
+        tokens, if project_output { config.vocab_size } else { 0 }, embedding,
+    )
 }
 
 fn integer(g: &Gguf, key: &str) -> Result<usize> {
@@ -968,20 +1002,41 @@ impl Model {
         Ok(())
     }
 
-    /// Config tap i is upstream hidden_states[i+1]: the post-block residual,
-    /// before final normalization. Prompt ingestion can omit the output head.
+    /// Return post-block residuals before final normalization. Intermediate
+    /// DSpark tap i matches upstream hidden_states[i+1]; the DSpark loader
+    /// separately rejects final-block taps, whose upstream tuple is normalized.
+    /// Prompt ingestion can omit the output head.
     pub(crate) fn step_with_taps(&self, sequence: &mut Sequence, token: u32, layers: &[usize],
         project_output: bool, admit_experts: bool, out: &mut Step, taps: &mut Vec<f32>) -> Result<()> {
-        ensure!(self.config.architecture == "qwen3", "DSpark target taps require dense ordinary Qwen3");
-        ensure!(!layers.is_empty() && layers.len() <= 16 && layers.iter().all(|i| *i < self.config.block_count)
-            && layers.windows(2).all(|ids| ids[0] < ids[1]), "target tap layers must be strictly increasing valid block indices (maximum 16)");
+        target_tap_block_bytes(&self.config, 1, layers, project_output)?;
         self.validate_tokens(sequence, &[token])?;
-        let width = layers.len().checked_mul(self.config.embedding_length).context("target tap width overflow")?;
+        let width = target_tap_width(&self.config, layers)?;
         taps.clear(); taps.try_reserve_exact(width).context("allocate target tap row")?;
         let start = sequence.position;
         let result = self.forward_token_with_taps(sequence, token, admit_experts, layers, taps)
             .and_then(|()| if project_output { self.project(sequence, out) } else { Ok(()) });
         if result.is_err() { sequence.rewind(start); taps.clear(); } result
+    }
+
+    /// Serial target reference for the same bounded row layout as the GPU block.
+    pub(crate) fn verify_tokens_with_taps(
+        &self, sequence: &mut Sequence, tokens: &[u32], layers: &[usize],
+        outputs: &mut Vec<TappedStep>,
+    ) -> Result<()> {
+        target_tap_block_bytes(&self.config, tokens.len(), layers, true)?;
+        self.validate_tokens(sequence, tokens)?;
+        let start = sequence.position;
+        outputs.resize_with(tokens.len(), TappedStep::default);
+        for (&token, row) in tokens.iter().zip(outputs.iter_mut()) {
+            if let Err(error) = self.step_with_taps(
+                sequence, token, layers, true, true, &mut row.output, &mut row.taps,
+            ) {
+                sequence.rewind(start);
+                outputs.clear();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Process a prompt without projecting every intermediate token to the full

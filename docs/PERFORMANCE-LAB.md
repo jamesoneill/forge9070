@@ -17,7 +17,7 @@ cargo test --locked -p nextora-engine --lib --bins --all-features
 | MiniCPM5 MoE | `experimental-minicpm5` | Load a validated minicpm5_moe GGUF with CPU or hybrid execution |
 | Sparse online attention | `experimental-sparse-attention` | Set NEXTORA_SPARSE_FLASH_ATTENTION=1 for Qwen4Exp QSA |
 | Prompt-lookup speculative decoding | `experimental-speculative` | Use nextora speculate with ordinary Qwen3/Qwen3 MoE |
-| Learned DSpark reference | `experimental-dspark` | Use nextora dspark-generate with a converted vanilla Qwen3DSparkModel draft and matching dense Qwen3 CPU/hybrid target |
+| Learned DSpark | `experimental-dspark` | Use nextora dspark-generate with a converted vanilla Qwen3DSparkModel draft; CPU or resident Vulkan draft and dense Qwen3 CPU/hybrid/Vulkan target |
 
 Normal builds keep MiniCPM5 disabled. Build features alone do not select the
 sparse kernel or speculative commands during ordinary generation. Capabilities,
@@ -52,9 +52,15 @@ cargo test --locked -p nextora-engine --lib --features experimental-minicpm5 min
   --prompt 'Test' --max-tokens 4 --json
 ```
 
-These checks do not establish pretrained quality or full published-vocabulary
-token-ID parity. MiniCPM5's separately released dense Llama checkpoints use a
-different architecture and are outside this MoE adapter.
+The 1 December validation additionally compared the native MiniCPM5 tokenizer
+rule against the published dense MiniCPM5-1B vocabulary: 133,682 cases covering
+130,560 entries matched encoding and decoding exactly. The source GGUF declares
+`llama-bpe`; a recorded validation-only override selects the audited `minicpm5`
+rule. This checks that rule with a real vocabulary, without claiming that the
+unavailable MoE checkpoint has identical tokenizer metadata. The separate dense
+Llama model is outside this MoE adapter. See the
+[pretrained evidence and reproduction](validation/pretrained-parity-2026-12-01.md).
+Full pretrained MoE numerics and quality remain unverified.
 
 ## Sparse attention
 
@@ -94,18 +100,33 @@ does not establish a speedup. See [the speculative guide](SPECULATIVE-DECODING.m
 
 [The native DSpark guide](DSPARK.md) describes conversion, target feature taps,
 the bidirectional draft backbone, persistent context K/V, vanilla Markov
-correction, confidence prefix selection and memory admission.
+correction, stochastic residual acceptance, calibrated confidence-prefix
+selection and memory admission.
 
 The converter preserves F32/F16/BF16 bytes and binds the artifact to the target's
 tokenizer metadata. A pinned public manifest covers all 64 tensor descriptors
 of the official Qwen3-4B block-7 drafter. Independent float64 fixtures check
 draft logits, hidden states, confidence, cache updates and target taps.
 
-The first learned implementation runs the drafter on CPU and verifies serially
-with a dense Qwen3 CPU/hybrid target. Confidence can only shorten proposals;
-the target determines every emitted token. Full pretrained-pair parity,
-accelerated learned verification and physical GPU performance remain separate
-acceptance work. No speedup is claimed for this reference path.
+The drafter runs on CPU or resident Vulkan. The GPU backbone, context projections,
+Markov/confidence heads and F32 draft KV use native kernels, with explicit host
+sampling/control. A resident dense target returns bounded block logits and
+post-layer taps; rejection rewinds only the unaccepted target suffix. The last
+accepted candidate is carried as the next anchor, keeping even a 32-proposal
+block within the 32-input verification limit.
+
+Temperature/top-k/top-p sampling uses the actual proposal distribution,
+`min(1,p/q)` acceptance and positive-residual correction. Adaptive confidence
+calibrates observed acceptance and profiles prior verification costs within one
+request. Its causal stopping rule preserves sampling correctness; it does not
+implement a global queue scheduler.
+
+The complete official BF16 drafter passed CPU numerical comparison against
+independent NumPy float64 equations, including all 2,127,104 logits across two
+seven-row blocks and 14 identical argmax IDs. Target features were synthetic;
+full pretrained target/draft quality and acceptance remain unverified. F32/F16/BF16
+GPU equations and end-to-end protocol checks use synthetic software Vulkan.
+Physical RX 9070 XT performance remains a separate measurement.
 
 ## ROCm and Vulkan comparison runner
 

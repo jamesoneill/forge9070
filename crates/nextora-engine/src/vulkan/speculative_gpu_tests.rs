@@ -169,25 +169,53 @@ fn speculative_maximum_block_preserves_yarn_and_growing_kv() {
             .map(|i| [8, 9, 10, 11, 12][i % 5])
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
-        gpu.verify_tokens(&mut block, &candidates, &mut rows)
+        gpu.verify_tokens_with_taps(&mut block, &candidates, &[0], &mut rows)
             .unwrap();
         assert_eq!(block.position(), 282);
         assert_eq!(block.kv_capacity, 512);
         assert_eq!(rows.len(), 32);
         for (&token, actual) in candidates.iter().zip(&rows) {
-            let expected = gpu.step(&mut serial, token).unwrap();
-            assert_eq!(actual.logits, expected.logits, "{precision:?} logits");
-            assert_eq!(actual.hidden, expected.hidden, "{precision:?} hidden");
+            let mut expected = Step::default();
+            let mut expected_taps = Vec::new();
+            gpu.step_with_taps(
+                &mut serial,
+                token,
+                &[0],
+                true,
+                &mut expected,
+                &mut expected_taps,
+            )
+            .unwrap();
+            assert_eq!(actual.taps, expected_taps);
+            assert_eq!(
+                actual.output.logits, expected.logits,
+                "{precision:?} logits"
+            );
+            assert_eq!(
+                actual.output.hidden, expected.hidden,
+                "{precision:?} hidden"
+            );
         }
         gpu.rewind_speculative(&mut block, 253).unwrap();
         gpu.rewind_speculative(&mut serial, 253).unwrap();
         let corrected = [21, 22, 23, 24, 25, 26, 27];
-        gpu.verify_tokens(&mut block, &corrected, &mut rows)
+        gpu.verify_tokens_with_taps(&mut block, &corrected, &[0], &mut rows)
             .unwrap();
         for (&token, actual) in corrected.iter().zip(&rows) {
-            let expected = gpu.step(&mut serial, token).unwrap();
-            assert_eq!(actual.logits, expected.logits);
-            assert_eq!(actual.hidden, expected.hidden);
+            let mut expected = Step::default();
+            let mut expected_taps = Vec::new();
+            gpu.step_with_taps(
+                &mut serial,
+                token,
+                &[0],
+                true,
+                &mut expected,
+                &mut expected_taps,
+            )
+            .unwrap();
+            assert_eq!(actual.taps, expected_taps);
+            assert_eq!(actual.output.logits, expected.logits);
+            assert_eq!(actual.output.hidden, expected.hidden);
         }
         for layer in 0..gpu.config().block_count {
             assert_eq!(

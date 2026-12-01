@@ -5,6 +5,7 @@
 //! expert fallback. A separate projection executor supports explicit hybrid
 //! execution. None of these paths depends on Strata or imports its GPU shaders.
 mod context;
+pub(crate) mod dspark;
 mod facade;
 mod hybrid;
 mod qwen38;
@@ -13,6 +14,7 @@ mod resident;
 pub use context::{KvPlacement, KvPrecision, DeviceOptions, discover, inspect_device, select_device};
 pub use facade::{GpuModel, GpuSequence};
 pub use hybrid::GpuMatvecExecutor;
+pub(crate) use context::Device;
 pub use qwen38::{QwenGpuModel, QwenGpuSequence};
 
 // Label and units distinguish resident weights, layer constants and Hybrid cache preparation.

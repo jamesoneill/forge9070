@@ -31,6 +31,8 @@ pub mod rope;
 pub mod runtime;
 pub mod server;
 pub mod speculative;
+pub(crate) mod speculative_sampling;
+pub(crate) mod dspark_policy;
 pub mod tokenizer;
 pub mod vulkan;
 
@@ -115,6 +117,6 @@ pub fn capabilities() -> serde_json::Value {
     capabilities["experimental_minicpm5"] = serde_json::json!({"compiled":cfg!(feature="experimental-minicpm5"),"architecture":"minicpm5_moe","pretrained_model_parity_verified":false});
     capabilities["experimental_sparse_attention"] = serde_json::json!({"compiled":cfg!(feature="experimental-sparse-attention"),"architecture":"qwen4exp","opt_in":"NEXTORA_SPARSE_FLASH_ATTENTION=1","selection":"existing_QSA_cells","physical_gpu_performance_verified":false});
     capabilities["experimental_speculative"] = serde_json::json!({"compiled":cfg!(feature="experimental-speculative"),"command":"speculate","draft_source":"prompt_lookup","sampling":"greedy","http_enabled":false,"physical_gpu_performance_verified":false});
-    capabilities["experimental_dspark"] = serde_json::json!({"compiled":cfg!(feature="experimental-dspark"),"command":"dspark-generate","draft_source":"Qwen3DSparkModel_vanilla","draft_backend":"cpu","target_architecture":"qwen3","target_backends":["cpu","hybrid"],"target_verification":"serial_exact_greedy","http_enabled":false,"pretrained_model_parity_verified":false,"physical_gpu_performance_verified":false});
+    capabilities["experimental_dspark"] = serde_json::json!({"compiled":cfg!(feature="experimental-dspark"),"command":"dspark-generate","draft_source":"Qwen3DSparkModel_vanilla","draft_backends":["cpu","resident_vulkan"],"target_architecture":"qwen3","target_backends":["cpu","hybrid","vulkan"],"target_verification":["serial_with_taps","bounded_block_with_taps"],"sampling":["exact_greedy","temperature_top_k_top_p_with_residual_correction"],"confidence_policy":["fixed_prefix","per_request_calibrated_latency_adaptive"],"http_enabled":false,"pretrained_target_pair_parity_verified":false,"physical_gpu_performance_verified":false});
     capabilities
 }

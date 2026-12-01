@@ -2,6 +2,7 @@
 """Offline tests for the bounded, byte-preserving native DSpark converter."""
 from __future__ import annotations
 import copy
+import contextlib
 import hashlib
 import io
 import json
@@ -10,7 +11,9 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import convert_dspark as converter
+import fetch_dspark_validation as fetcher
 from make_dspark_fixture import CONFIG, make_target, make_tensors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -265,6 +268,81 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             converter.convert(self.config, self.weights, self.target, self.weights)
         self.assertEqual(hashlib.sha256(self.weights.read_bytes()).digest(), digest)
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        ConverterTests.setUp(self)
+        self.raw = self.weights.read_bytes()
+        self.digest = hashlib.sha256(self.raw).hexdigest()
+        self.audit = self.directory / 'audit.json'
+        self.source = {'model': 'fixture/draft', 'revision': '0' * 40,
+            'url': 'https://huggingface.co/fixture/draft/resolve/' + '0' * 40 + '/model.safetensors',
+            'config': CONFIG, 'config_sha256': hashlib.sha256(self.config.read_bytes()).hexdigest(),
+            'safetensors_bytes': len(self.raw), 'header_length': struct.unpack_from('<Q', self.raw)[0],
+            'manifest': self.manifest}
+        self.audit.write_text(json.dumps(self.source))
+
+    def run_fetch(self, raw=None, digest=None):
+        response = io.BytesIO(self.raw if raw is None else raw)
+        response.status = 200
+        response.headers = {'Content-Length': str(len(self.raw))}
+        opener = mock.Mock()
+        opener.open.return_value = response
+        with mock.patch.object(fetcher.urllib.request, 'build_opener', return_value=opener), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return fetcher.fetch(self.audit, self.target, self.output, digest or self.digest)
+
+    def test_streamed_download_preserves_every_tensor_and_whole_source_hash(self):
+        report = self.run_fetch()
+        _, descriptors, payloads = read_converted(self.output)
+        self.assertTrue(report['source_sha256_verified'])
+        self.assertEqual(report['source_sha256'], self.digest)
+        self.assertEqual(report['gguf_sha256'], hashlib.sha256(self.output.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(self.output.with_suffix('.download.json').read_text()), report)
+        for name, record in self.manifest.items():
+            if name != '__metadata__':
+                start, end = record['data_offsets']
+                self.assertEqual(payloads[name], self.payload[start:end])
+                self.assertEqual(report['tensor_sha256'][name], hashlib.sha256(self.payload[start:end]).hexdigest())
+
+    def test_truncated_or_changed_download_never_publishes_partial_model(self):
+        for raw, digest in [(self.raw[:-1], self.digest), (self.raw, '0' * 64)]:
+            with self.assertRaises(ValueError):
+                self.run_fetch(raw=raw, digest=digest)
+            self.assertFalse(self.output.exists())
+            self.assertFalse(self.output.with_suffix('.download.json').exists())
+            self.assertFalse(list(self.directory.glob('.dspark-validation-*')))
+
+    def test_download_cannot_overwrite_existing_or_symlinked_provenance(self):
+        sidecar = self.output.with_suffix('.download.json')
+        sidecar.write_text('preserve existing provenance')
+        with self.assertRaisesRegex(ValueError, 'sidecar already exists'):
+            self.run_fetch()
+        self.assertEqual(sidecar.read_text(), 'preserve existing provenance')
+        sidecar.unlink()
+        sentinel = self.directory / 'sentinel'
+        sentinel.write_bytes(b'unchanged')
+        try:
+            sidecar.symlink_to(sentinel)
+        except (OSError, NotImplementedError):
+            return  # Windows may not grant symlink creation to this test account.
+        with self.assertRaisesRegex(ValueError, 'sidecar already exists'):
+            self.run_fetch()
+        self.assertEqual(sentinel.read_bytes(), b'unchanged')
+
+    def test_unpinned_urls_and_private_redirects_fail_before_network(self):
+        self.source['model'] = 'fixture/draft?redirect=http://127.0.0.1'
+        self.audit.write_text(json.dumps(self.source))
+        with mock.patch.object(fetcher.urllib.request, 'build_opener') as opener:
+            with self.assertRaises(ValueError):
+                fetcher.fetch(self.audit, self.target, self.output, self.digest)
+            opener.assert_not_called()
+        for url in ['http://huggingface.co/a', 'https://127.0.0.1/a', 'file:///etc/passwd',
+                    'https://huggingface.co.evil.invalid/a', 'https://user@huggingface.co/a']:
+            with self.assertRaises(ValueError):
+                fetcher.PublicHfRedirects().redirect_request(None, None, 302, '', {}, url)
+        fetcher.check_public_hf_url('https://cas-bridge.xethub.hf.co/xet-bridge-us/example')
 
 
 if __name__ == '__main__':

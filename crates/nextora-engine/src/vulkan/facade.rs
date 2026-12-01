@@ -2,7 +2,7 @@
 use super::{DeviceOptions, qwen38, resident};
 use crate::{
     gguf::{Gguf, Value as GgufValue},
-    model::{Config, Step},
+    model::{Config, Step, TappedStep},
 };
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -95,6 +95,12 @@ impl GpuModel {
             Self::Qwen38(m) => m.memory_stats(),
         }
     }
+    pub(crate) fn shared_device(&self) -> Result<Arc<super::Device>> {
+        match self {
+            Self::Ordinary(model) => Ok(model.shared_device()),
+            Self::Qwen38(_) => bail!("learned DSpark requires an ordinary dense Qwen3 target device"),
+        }
+    }
     pub fn new_sequence(&self) -> Result<GpuSequence> {
         match self {
             Self::Ordinary(m) => Ok(GpuSequence::Ordinary(m.new_sequence()?)),
@@ -134,6 +140,34 @@ impl GpuModel {
             }
             (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
                 bail!("speculative rollback does not support Qwen4Exp recurrent state")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn step_with_taps(
+        &self, s: &mut GpuSequence, token: u32, layers: &[usize], project_output: bool,
+        output: &mut Step, taps: &mut Vec<f32>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.step_with_taps(sequence, token, layers, project_output, output, taps)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("DSpark target taps require dense ordinary Qwen3")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn verify_tokens_with_taps(
+        &self, s: &mut GpuSequence, tokens: &[u32], layers: &[usize],
+        outputs: &mut Vec<TappedStep>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.verify_tokens_with_taps(sequence, tokens, layers, outputs)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("DSpark target taps require dense ordinary Qwen3")
             }
             _ => bail!("GPU model and sequence architectures differ"),
         }
