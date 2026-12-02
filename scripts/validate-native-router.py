@@ -504,12 +504,14 @@ def validate_eviction(binary: Path, directory: Path, backend: str, checks: list[
 
 
 def validate_deadline(binary: Path, directory: Path, backend: str, checks: list[str]) -> None:
+    warm_slot_wait = backend == "vulkan"
+    resident_names = ("b.gguf", "c.gguf") if warm_slot_wait else ("a.gguf", "b.gguf")
     config = configuration(resident=2, parallel=1)
     with server(binary, directory, config, backend=backend, parallel=1,
                 queue_timeout=10) as service:
         # Preload before timing; shader creation and first-use setup are unrelated
         # to the particular capacity/admission deadline being measured below.
-        for name in ("a.gguf", "b.gguf"):
+        for name in resident_names:
             for _ in range(3):
                 code, detail = service.json("/api/router/preload", {"model": name})
                 check(code in (200, 504), "deadline fixture preload failed: " + json.dumps(detail))
@@ -517,33 +519,69 @@ def validate_deadline(binary: Path, directory: Path, backend: str, checks: list[
                     break
             service.wait_for(lambda data, model=name:
                              model_states(data["router"])[model]["state"] == "ready", seconds=60)
+        if warm_slot_wait:
+            response(service, "b.gguf", "BBBB")
+            response(service, "c.gguf", "CCCC")
+            warm_snapshot = router_status(service)
+            warm_c = model_states(warm_snapshot)["c.gguf"]
         jobs = []
         try:
-            first = Job(service, body("a.gguf", max_tokens=16384, stream=True))
+            first = Job(service, body(resident_names[0], max_tokens=16384, stream=True))
             jobs.append(first)
             service.wait_for(lambda data: data["admission"]["active"] == 1)
-            second = Job(service, body("b.gguf", max_tokens=16384, stream=True))
+            second = Job(service, body(resident_names[1], max_tokens=16384, stream=True))
             jobs.append(second)
             service.wait_for(lambda data: data["admission"]["queued"] == 1
                              and data["router"]["active_leases"] == 2)
-            cold = Job(service, body("c.gguf", max_tokens=4, stream=True))
-            jobs.append(cold)
-            service.wait_for(lambda data: model_states(data["router"])["c.gguf"]["state"] == "waiting_capacity")
-            # Deliberately consume part of C's one deadline while A and B are
-            # both leased. B is already first in the generation queue, so after
-            # A disconnects it remains active while C loads and queues behind it.
-            remaining = cold.started_at + 5.0 - time.monotonic()
+            waiting = Job(service, body("c.gguf", max_tokens=4, stream=True))
+            jobs.append(waiting)
+            if warm_slot_wait:
+                service.wait_for(lambda data:
+                                 model_states(data["router"])["c.gguf"]["state"] == "ready"
+                                 and model_states(data["router"])["c.gguf"]["active_leases"] == 1
+                                 and model_states(data["router"])["c.gguf"]["waiters"] == 1
+                                 and data["admission"]["active"] == 1
+                                 and data["admission"]["queued"] == 1)
+            else:
+                service.wait_for(lambda data: model_states(data["router"])["c.gguf"]["state"] == "waiting_capacity")
+            # Consume half of C's one deadline in its first waiting phase. CPU
+            # then releases A so cold C can load and queue behind B. Vulkan keeps
+            # B active and cancels the first, globally queued C: the second C
+            # moves from its model-slot wait to global admission without waiting
+            # for a cold load or cancellation of an inflight GPU operation.
+            remaining = waiting.started_at + 5.0 - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
-            first.cancel()
-            service.wait_for(lambda data: model_states(data["router"])["c.gguf"]["state"] == "ready"
-                             and data["admission"]["queued"] == 1)
-            check(cold.done.wait(12), "cold request did not finish at its waiting deadline")
-            check(cold.finished_at is not None, "cold request completion timestamp is absent")
-            elapsed = cold.finished_at - cold.started_at
-            check(cold.status() == 504 and 9.0 <= elapsed < 13.0,
-                  f"deadline restarted between loading and generation admission: status={cold.status()}, elapsed={elapsed}")
-            checks.append("One deadline spans cold capacity waiting, loading and global generation admission")
+            if warm_slot_wait:
+                check(second.status() is None, "C's lease holder must still be globally queued")
+                second.cancel()
+                transitioned = service.wait_for(lambda data:
+                                              model_states(data["router"])["c.gguf"]["state"] == "ready"
+                                              and model_states(data["router"])["c.gguf"]["active_leases"] == 1
+                                              and model_states(data["router"])["c.gguf"]["waiters"] == 0
+                                              and model_states(data["router"])["b.gguf"]["active_leases"] == 1
+                                              and data["admission"]["active"] == 1
+                                              and data["admission"]["queued"] == 1
+                                              and not waiting.done.is_set())["router"]
+                check(waiting.status() is None, "timed C completed before entering global admission")
+                current_c = model_states(transitioned)["c.gguf"]
+                check(current_c["loads"] == warm_c["loads"]
+                      and current_c["load_attempts"] == warm_c["load_attempts"]
+                      and transitioned["resident_models"] == warm_snapshot["resident_models"] == 2
+                      and transitioned["loading"] == 0,
+                      "the warm model-slot deadline case unexpectedly changed model residency")
+            else:
+                first.cancel()
+                service.wait_for(lambda data: model_states(data["router"])["c.gguf"]["state"] == "ready"
+                                 and data["admission"]["queued"] == 1)
+            check(waiting.done.wait(12), "routed request did not finish at its waiting deadline")
+            check(waiting.finished_at is not None, "routed request completion timestamp is absent")
+            elapsed = waiting.finished_at - waiting.started_at
+            check(waiting.status() == 504 and 9.0 <= elapsed < 13.0,
+                  f"deadline restarted before global generation admission: status={waiting.status()}, elapsed={elapsed}")
+            checks.append("One deadline spans a warm model-slot wait and global generation admission"
+                          if warm_slot_wait else
+                          "One deadline spans cold capacity waiting, loading and global generation admission")
             service.wait_for(lambda data: data["router"]["waiters"] == 0
                              and data["admission"]["queued"] == 0)
             checks.append("A timed-out routed request releases both registry and generation queue credits")
@@ -714,7 +752,8 @@ def main() -> None:
             validate_eviction(binary, directory, args.backend, checks)
             print("Checking bounded cold waiters and shared-load cancellation", flush=True)
             validate_cold_waiters(binary, directory, args.backend, checks)
-            print("Checking one deadline across loading and generation admission", flush=True)
+            print("Checking one deadline across model-slot and generation admission" if args.backend == "vulkan"
+                  else "Checking one deadline across loading and generation admission", flush=True)
             validate_deadline(binary, directory, args.backend, checks)
             print("Checking aggregate memory rejection and rollback", flush=True)
             validate_budget(binary, directory, args.backend, checks)

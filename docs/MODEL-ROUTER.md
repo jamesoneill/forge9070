@@ -286,6 +286,14 @@ admission cases use four layers to retain observable active requests. A
 software-driver pass establishes the exercised control and numerical
 behaviour, not RX 9070 XT throughput or production hardware readiness.
 
+The CPU deadline case covers cold capacity waiting, loading and global
+generation admission. The software-Vulkan deadline case first warms both
+models, then moves a request from its per-model slot wait to the global queue
+by cancelling a different, globally queued request. It checks the same original
+deadline without assuming a maximum cold-upload or in-flight GPU cancellation
+latency. Separate Vulkan cases still exercise cold loading, coalescing and
+cancellation.
+
 The report records the binary and fixture hashes, completed checks, backend
 and elapsed time. Relevant cases include exact/alias selection, one load for
 concurrent cold requests, isolated prefix caches, capacity and eviction,
