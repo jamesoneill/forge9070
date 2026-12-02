@@ -1,4 +1,5 @@
-//! Process-local admission for a bounded cache of dense Qwen3 runtimes.
+//! Process-local admission for bounded ordinary-attention CPU runtimes and
+//! shared-device dense Qwen3 Vulkan runtimes.
 //! Host bytes are conservative planning allowances, not measured RSS or an OS
 //! reservation. Shared Vulkan buffer allocations retain their existing hard cap.
 use super::*;
@@ -15,6 +16,82 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// Check catalogue policy without probing or creating a Vulkan device. Keep
+/// this shared by registry construction and managed preflight so registration
+/// cannot promise an architecture/backend combination that loading rejects.
+pub(crate) fn validate_managed_model_policy(
+    architecture: &str,
+    options: &BackendArgs,
+) -> Result<()> {
+    ensure!(
+        (1..=4).contains(&options.state_slots),
+        "managed state_slots must be in 1..=4"
+    );
+    ensure!(
+        matches!(architecture, "qwen3" | "qwen3moe" | "minicpm5_moe"),
+        "managed residency supports qwen3, qwen3moe and enabled minicpm5_moe; {architecture} has no managed state reservation"
+    );
+    ensure!(
+        architecture != "minicpm5_moe" || cfg!(feature = "experimental-minicpm5"),
+        "managed MiniCPM5 requires an experimental-minicpm5 build"
+    );
+    let requested = options.selected()?;
+    ensure!(
+        requested != Backend::Hybrid,
+        "managed residency supports CPU or dense qwen3 Vulkan; hybrid remains available in single-model mode"
+    );
+    ensure!(
+        !options.fast_math
+            && options.direct_experts != Some(true)
+            && options.kv_precision == KvPrecision::F32
+            && options.kv_placement == KvPlacement::Gpu
+            && options.kv_ram_mib.is_none(),
+        "managed residency requires standard arithmetic and F32 GPU KV; use single-model mode for other policies"
+    );
+    ensure!(
+        options.expert_ram_mib.is_none_or(|mib| mib == 0),
+        "managed residency uses mapped experts with no owned expert cache; --expert-ram-mib must be omitted or 0"
+    );
+    if architecture != "qwen3" {
+        ensure!(
+            matches!(requested, Backend::Cpu | Backend::Auto),
+            "managed {architecture} residency requires CPU; shared Vulkan residency supports dense qwen3 only"
+        );
+        ensure!(
+            requested != Backend::Auto || options.permits_cpu_selection(),
+            "managed {architecture} residency requires CPU; auto cannot discard explicit Vulkan settings"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_managed_backend_with_probe(
+    architecture: &str,
+    options: &BackendArgs,
+    probe: impl FnOnce(&DeviceOptions) -> Result<Option<usize>>,
+) -> Result<ResolvedBackend> {
+    validate_managed_model_policy(architecture, options)?;
+    if architecture != "qwen3" {
+        let requested = options.selected()?;
+        // Native Qwen3 MoE has a Vulkan path, but it is not the shared-device
+        // managed path. Select CPU here before discovery or shared-device reuse.
+        return Ok(ResolvedBackend {
+            selection: BackendSelection {
+                requested,
+                selected: Backend::Cpu,
+                automatic: requested == Backend::Auto,
+                reason: if requested == Backend::Auto {
+                    format!("Managed {architecture} residency selected CPU before hardware discovery; shared Vulkan residency supports dense qwen3")
+                } else {
+                    "Explicit CPU backend selection".to_owned()
+                },
+            },
+            device: options.device_options()?,
+        });
+    }
+    options.resolve_architecture_with_probe(architecture, probe)
+}
 
 #[derive(Default)]
 struct ResourceState {
@@ -60,7 +137,8 @@ impl ManagedPlan {
             "host_reserve_bytes":self.host_reserve_bytes,"device_reserve_bytes":self.device_reserve_bytes,
             "gpu_plan":self.gpu_plan,"host_measurement":"planned_allowance_not_process_rss",
             "native_host_plan_available_bytes_is_planning_allowance":true,
-            "policy":"dense_qwen3_all_promised_states_and_load_peak"})
+            "expert_cache_policy":"mapped_experts_no_owned_cache",
+            "policy":"managed_ordinary_attention_all_promised_states_and_load_peak"})
     }
 }
 
@@ -194,39 +272,19 @@ impl ManagedResources {
         options: &BackendArgs,
     ) -> Result<ManagedPlan> {
         let start = Instant::now();
-        ensure!(
-            (1..=4).contains(&options.state_slots),
-            "managed state_slots must be in 1..=4"
-        );
-        ensure!(
-            options.selected()? != Backend::Hybrid,
-            "managed residency supports dense qwen3 CPU or Vulkan; hybrid remains available in single-model mode"
-        );
-        ensure!(
-            !options.fast_math
-                && options.direct_experts != Some(true)
-                && options.kv_precision == KvPrecision::F32
-                && options.kv_placement == KvPlacement::Gpu
-                && options.kv_ram_mib.is_none(),
-            "managed residency currently requires standard arithmetic and F32 GPU KV; use single-model mode for other policies"
-        );
         let initial_stamp = SourceStamp::read(path)?;
-        let source = Arc::new(Gguf::open(&initial_stamp.canonical)?);
+        // Managed admission reserves the mapped checkpoint, not a second owned
+        // expert copy. Expert leases borrow mapped bytes when this cache is zero.
+        let source = Arc::new(Gguf::open_with_cache(&initial_stamp.canonical, 0)?);
         initial_stamp.validate()?;
-        ensure!(
-            source
-                .meta
-                .get("general.architecture")
-                .and_then(GgufValue::as_str)
-                == Some("qwen3"),
-            "managed residency currently supports dense qwen3 only; other architectures remain available in single-model mode"
-        );
+        let architecture = source
+            .meta
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .context("managed model has no general.architecture")?;
+        validate_managed_model_policy(architecture, options)?;
         let checked = Model::load(Arc::clone(&source), context)?;
         let config = checked.config().clone();
-        ensure!(
-            config.expert_count == 0,
-            "managed residency requires a dense qwen3 checkpoint"
-        );
         drop(checked);
         let mut stamps = source
             .shard_paths()
@@ -238,7 +296,7 @@ impl ManagedResources {
             stamps.push(initial_stamp);
         }
         let mut effective = options.clone();
-        {
+        if config.architecture == "qwen3" && effective.selected()? != Backend::Cpu {
             let state = self
                 .state
                 .lock()
@@ -251,12 +309,14 @@ impl ManagedResources {
                     effective.device.is_none_or(|requested| requested == index),
                     "managed models must use the same Vulkan adapter"
                 );
-                if effective.selected()? != Backend::Cpu {
-                    effective.device = Some(index);
-                }
+                effective.device = Some(index);
             }
         }
-        let mut resolved = effective.resolve_for_architecture("qwen3")?;
+        let mut resolved = resolve_managed_backend_with_probe(
+            &config.architecture,
+            &effective,
+            crate::vulkan::select_device,
+        )?;
         let backend = resolved.selection.selected;
         ensure!(
             matches!(backend, Backend::Cpu | Backend::Vulkan),
@@ -489,7 +549,7 @@ impl ManagedResources {
             backend: plan.backend,
             selection: plan.selection,
             host_plan: plan.host_plan,
-            warmup: json!({"enabled":false,"reason":"dense_model"}),
+            warmup: json!({"enabled":false,"reason":"managed_owned_expert_cache_disabled"}),
             load_timings_ms: json!({"managed_preflight":plan.preflight_ms,"runtime_initialization":started.elapsed().as_secs_f64()*1000.0,"unit":"milliseconds"}),
             managed: Some(reservation),
         })
@@ -507,7 +567,8 @@ impl ManagedResources {
                 "host_headroom_policy":"MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
                 "os_margin_bytes":state.os_margins.last_key_value().map_or(0, |(&margin, _)| margin),
                 "device_measurement":"one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
-                "policy":"dense_qwen3_checked_aggregate_reservations"})
+                "expert_cache_policy":"mapped_experts_no_owned_cache",
+                "policy":"managed_ordinary_attention_checked_aggregate_reservations"})
             }
             Err(_) => json!({"error":"managed resources lock poisoned"}),
         }
@@ -566,20 +627,50 @@ fn host_reserve(
     let q = c.head_count as u128 * c.head_dim as u128;
     let k = c.head_count_kv as u128 * c.head_dim as u128;
     let t = c.context_length as u128;
-    let f = c.feed_forward_length as u128;
-    // Two copies of full CPU KV account for Vec growth. Scratch includes model
-    // vectors, attention, output/sampling, token history and graph bookkeeping.
+    // Ordinary MoE may have no dense FFN width. MiniCPM5 can alternate leading
+    // dense, routed and shared FFNs, so both scratch arrays retain the largest
+    // validated width. The shared width is represented by its actual tensor.
+    let f = source
+        .tensors
+        .iter()
+        .filter(|(name, _)| name.ends_with(".ffn_gate_shexp.weight"))
+        .try_fold(
+            c.feed_forward_length.max(c.expert_feed_forward_length) as u128,
+            |width, (_, tensor)| {
+                ensure!(
+                    tensor.dims.len() == 2 && tensor.dims[1] > 0,
+                    "managed shared expert has invalid FFN dimensions"
+                );
+                Ok::<_, anyhow::Error>(width.max(tensor.dims[1] as u128))
+            },
+        )?;
+    // Retained Vec capacity can approach twice the full CPU KV payload. During
+    // a moving reallocation one old K or V array also remains live alongside
+    // its replacement, after other arrays have already grown. Reserve that
+    // overlap separately instead of relying on the fixed scratch allowance.
+    // Scratch includes model vectors, attention, output/sampling, token history
+    // and graph bookkeeping.
     let kv = if backend == Backend::Cpu {
-        k * t * c.block_count as u128 * 16
+        k * t * (c.block_count as u128 * 16 + 4)
     } else {
         0
     };
-    let scratch = (4 * e + 2 * q + 2 * k + 2 * f + c.rope_dimension_count as u128) * 4
+    // Dense scratch has fixed capacities. Routed/shared FFN resizing needs room
+    // for amortized Vec growth and the old allocation while one array grows.
+    // Eight maximum-width float arrays conservatively cover both gate/up
+    // arrays and their transition peaks. Router vectors retain all expert
+    // scores; selected experts keep two lists of borrowed tensor descriptors
+    // alive for the complete routed calculation, without copying their weights.
+    let ffn_arrays = if c.expert_count == 0 { 2 } else { 8 };
+    let query_arrays = if c.architecture == "minicpm5_moe" { 3 } else { 2 };
+    let routing = c.expert_count as u128 * 64 + c.experts_per_token as u128 * 1024;
+    let scratch = (4 * e + query_arrays * q + 2 * k + ffn_arrays * f + c.rope_dimension_count as u128) * 4
         + c.head_count as u128 * t * 4
         + c.vocab_size as u128 * 32
         + t * 32
         + c.block_count as u128 * 24 * 4096
-        + c.head_dim as u128 * 32 * 4;
+        + c.head_dim as u128 * 32 * 4
+        + routing;
     let state =
         ((64 * MIB as u128 + kv + scratch) * slots as u128).max(native.state_reserve_bytes as u128);
     let buffers = gpu.map_or(0, |p| p.host_buffer_reserve_bytes) as u128

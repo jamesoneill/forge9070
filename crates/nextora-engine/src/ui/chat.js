@@ -35,7 +35,7 @@ function createNextoraChat(state, api, requireKey) {
   const status = el('chat-status'), preview = el('chat-context');
   const history = [];
   let controller = null, readingFiles = false, checking = false, model = null, resolvedModel = null;
-  let outputCap = 0, draftVersion = 0, benchmark = null;
+  let outputCap = -1, draftVersion = 0, benchmark = null;
 
   function invalidatePreview() {
     draftVersion++;
@@ -43,7 +43,8 @@ function createNextoraChat(state, api, requireKey) {
   }
 
   function update() {
-    const current = state.config?.router_enabled ? state.routerTarget || null
+    const managed = !!state.config?.router_enabled;
+    const current = managed ? state.routerTarget || null
       : state.status?.model || (state.tuningActive ? state.config?.model : null) || null;
     if (current !== model) {
       model = current;
@@ -57,17 +58,32 @@ function createNextoraChat(state, api, requireKey) {
     const routedModels = state.status?.router?.models || [];
     const targets = resolvedModel ? [resolvedModel] : routedModels.some(item => item.id === model) ? [model] : state.status?.router?.aliases?.[model] ||
       (model === 'auto' && state.status?.router?.default_model ? [state.status.router.default_model] : [model]);
-    const caps = routedModels.filter(item => targets.includes(item.id)).map(item => item.max_tokens).filter(Number.isFinite);
-    const maximum = caps.length ? Math.min(...caps) : state.config?.settings?.max_tokens || 128;
+    const caps = routedModels.filter(item => targets.includes(item.id)).map(item => item.max_tokens)
+      .filter(value => Number.isFinite(value) && value > 0);
+    const knownDestination = !managed || caps.length > 0;
+    // An unresolved alias may choose any compatible destination. Once a reply
+    // or context check resolves it, targets contains only that concrete model.
+    // These are configured ceilings; current availability remains server-owned.
+    const maximum = caps.length ? Math.max(...caps) : managed ? 0 : state.config?.settings?.max_tokens || 128;
     if (outputCap !== maximum) {
+      const previousLimit = limit.value;
       outputCap = maximum;
-      limit.max = String(maximum);
-      limit.value = String(Math.min(Number(limit.value) || 128, maximum));
-      invalidatePreview();
+      if (maximum > 0) {
+        limit.max = String(maximum);
+        limit.value = String(Math.min(Number(limit.value) || 128, maximum));
+      } else {
+        limit.removeAttribute('max');
+        limit.value = '';
+      }
+      // Resolving an alias can narrow the ceiling without changing the
+      // counted request. Keep that result unless the actual output changed.
+      if (limit.value !== previousLimit) invalidatePreview();
     }
-    const available = !!model && state.connected && !state.applying && !state.tuningActive && !state.status?.admission?.model_changing;
-    el('chat-model').textContent = model ? model.split(/[\\/]/).pop() : 'Load a model to chat';
+    const available = !!model && knownDestination && state.connected && !state.applying && !state.tuningActive && !state.status?.admission?.model_changing;
+    el('chat-model').textContent = model ? model.split(/[\\/]/).pop() : managed ? 'Choose a registered model or task' : 'Load a model to chat';
     if (resolvedModel && resolvedModel !== model) el('chat-model').textContent += ' → ' + resolvedModel;
+    if (model && !knownDestination) el('chat-model').textContent += ' · no registered destination; clear the chat or choose a model';
+    limit.title = managed ? 'Configured output limit. The service checks model availability and full context when you send.' : '';
     const busy = !!controller || !!benchmark || readingFiles || checking;
     el('chat-router-target').disabled = busy || !state.connected;
     el('speed-run').disabled = !available || busy;
@@ -75,10 +91,10 @@ function createNextoraChat(state, api, requireKey) {
     el('chat-send').disabled = !available || busy || !prompt.value.trim();
     el('chat-count').disabled = el('chat-send').disabled;
     el('chat-stop').hidden = !controller;
-    el('chat-clear').disabled = busy || !log.childElementCount;
+    el('chat-clear').disabled = busy || (!log.childElementCount && !resolvedModel);
     el('chat-files').disabled = busy;
     prompt.readOnly = busy;
-    limit.disabled = busy;
+    limit.disabled = busy || !knownDestination;
   }
 
   function requestBody() {

@@ -79,11 +79,13 @@ for changes since the recording.
 
 ### Serve several small models on demand
 
-The native router keeps a registered collection of dense Qwen3 models available
-through one API. Exact model IDs and configured task aliases load models lazily;
-idle models are evicted under shared RAM reservations and a shared Vulkan
-allocation budget. The console shows residency and provides preload/unload
-controls. CPU and standard F32 Vulkan context execution are supported initially.
+The native router serves registered local models through one API. Dense Qwen3
+supports CPU or standard F32 Vulkan execution; Qwen3 MoE and feature-enabled
+MiniCPM5 MoE support managed CPU execution. Exact IDs and task aliases load
+models on demand, with shared memory reservations and idle eviction. Aliases
+consider output limits, available model slots and retry cooldowns, and a
+read-only preview explains each choice. The console provides model/alias search,
+state filters, paging, and chat/preload/unload controls.
 
 ```bash
 nextora serve --models-dir ./models --router-config ./router.json --backend auto --open-ui

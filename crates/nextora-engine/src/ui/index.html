@@ -131,9 +131,21 @@
             <p class="section-description">Choose a model or a configured task in Chat. Preload models to avoid waiting on the first request, or unload idle models to release memory.</p>
             <p id="router-summary" class="field-help"></p>
             <p id="router-memory" class="field-help"></p>
+            <div class="router-controls">
+              <div class="field"><label for="router-search">Find models</label><input id="router-search" type="search" placeholder="Model ID or task alias" maxlength="1024" autocomplete="off" aria-controls="router-models"></div>
+              <div class="field"><label for="router-state">Residency state</label><select id="router-state" aria-controls="router-models"><option value="all">All states</option><option value="ready">Ready</option><option value="unloaded">Unloaded</option><option value="loading">Loading</option><option value="waiting_capacity">Waiting for memory</option><option value="evicting">Evicting</option><option value="failed">Failed</option></select></div>
+              <button id="router-reset" class="text-button" type="button" disabled>Reset filters</button>
+            </div>
+            <p id="router-results" class="field-help" role="status" aria-live="polite"></p>
             <div id="router-models" class="router-models"></div>
+            <p id="router-empty" class="field-help" hidden>Try another model ID, task alias or residency state.</p>
+            <nav id="router-pagination" class="router-pagination" aria-label="Model registry pages" hidden>
+              <button id="router-previous" class="button button-secondary" type="button" aria-controls="router-models">Previous</button>
+              <span id="router-page" class="field-help"></span>
+              <button id="router-next" class="button button-secondary" type="button" aria-controls="router-models">Next</button>
+            </nav>
             <p id="router-message" class="field-help" role="status"></p>
-            <p class="small-note">Model registrations, task aliases and memory limits come from the router configuration file. Restart the service after editing it.</p>
+            <p class="small-note">Model registrations, pinning, task aliases and memory limits come from the router configuration file. Restart the service after editing it.</p>
           </section>
 
           <section id="tuning" class="card" aria-labelledby="tuning-heading">

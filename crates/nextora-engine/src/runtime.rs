@@ -12,7 +12,7 @@ use std::{path::Path, sync::Arc};
 
 #[path = "runtime_managed.rs"]
 mod managed;
-pub(crate) use managed::ManagedResources;
+pub(crate) use managed::{ManagedResources, validate_managed_model_policy};
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
