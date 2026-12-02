@@ -1,0 +1,431 @@
+{
+  "date_utc": "2026-11-30",
+  "repository": "jamesoneill/forge9070",
+  "branch": "feat/minicpm5-and-performance-lab",
+  "parent_commit": "036428741899c45fc8d5369adb0a6d9dcff16407",
+  "environment": {
+    "os": "Linux-6.18.57-x86_64-with-glibc2.41",
+    "rust": "1.100.0 (0ef1bc386 2026-11-09)",
+    "shader_compiler": "glslang 15.2.0",
+    "gpu_correctness_runtime": "Mesa software Vulkan (lavapipe/llvmpipe)"
+  },
+  "validation_scope": "All listed executions were repeated after the execution-environment restart and source recovery. Synthetic fixtures and software Vulkan are not pretrained-quality or hardware-speed measurements.",
+  "source_manifest": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "sha256": "46424ec1ada46c7b44f3a71d38d4efc828c6e7fa14c74bfb0f71db5d33670dd1",
+      "bytes": 10847
+    },
+    {
+      "path": "crates/nextora-engine/Cargo.toml",
+      "sha256": "fb06fb0dac97bb50cd4a910d093d62805452696391197a0bb6b0a8020e1556f6",
+      "bytes": 957
+    },
+    {
+      "path": "crates/nextora-engine/shaders/sparse_attention.comp",
+      "sha256": "02b01fcc7c0d7b9b60ce828efd63e79767d192cdfdd7024e31ce3c3e87792a51",
+      "bytes": 6770
+    },
+    {
+      "path": "crates/nextora-engine/src/cli.rs",
+      "sha256": "84dd130fbc171baadc91b608413c73c51c691bf42363058d00ad34f1c7cb7c30",
+      "bytes": 28437
+    },
+    {
+      "path": "crates/nextora-engine/src/dspark.rs",
+      "sha256": "c7092f4a54aa7425a5daa4a8dfec534802b22a26da7414b71ffaa07f41159a3d",
+      "bytes": 40015
+    },
+    {
+      "path": "crates/nextora-engine/src/dspark_tests.rs",
+      "sha256": "243cfc086c513ade19406cd07cd4e34c653848c4b573996475ca738456ef9c15",
+      "bytes": 13287
+    },
+    {
+      "path": "crates/nextora-engine/src/lib.rs",
+      "sha256": "c2f85ada0953df52da9c127e4f42f0938b46eeab9974c2d9be841a030e863ff6",
+      "bytes": 7475
+    },
+    {
+      "path": "crates/nextora-engine/src/memory.rs",
+      "sha256": "3ef26e3a87ec542ba4c1e7a5e7d344a5ba4411f1617ee5b1a42340e106255c78",
+      "bytes": 29487
+    },
+    {
+      "path": "crates/nextora-engine/src/minicpm5.rs",
+      "sha256": "74479eb68c4e3e17326d21850add47026b8413dd9a256b24761498db6ecd74c6",
+      "bytes": 3259
+    },
+    {
+      "path": "crates/nextora-engine/src/model.rs",
+      "sha256": "a4b9b3552f850604bda0f2d317064744ef54f8f09be48a4d316309c26433322c",
+      "bytes": 70800
+    },
+    {
+      "path": "crates/nextora-engine/src/model_fit.rs",
+      "sha256": "68aa8b13be9c1050145af0765a39a27d282ac662c5e6f60b82f76a91e2e5b19c",
+      "bytes": 14867
+    },
+    {
+      "path": "crates/nextora-engine/src/qwen38.rs",
+      "sha256": "da214ae4ab71f7875bd92b8643e4534eb6d2624d7465bdeee5fffebd9b699e1e",
+      "bytes": 59979
+    },
+    {
+      "path": "crates/nextora-engine/src/runtime.rs",
+      "sha256": "5901a4cb4a359a3a9ae41602ec13edfe2296e2712d230326f9c01731344a8e87",
+      "bytes": 37177
+    },
+    {
+      "path": "crates/nextora-engine/src/server/control.rs",
+      "sha256": "85475122686dc53cd1103e0bbfceda6fdefcb2eae0be6d0bf5c335edd2bb9628",
+      "bytes": 51943
+    },
+    {
+      "path": "crates/nextora-engine/src/server/hub.rs",
+      "sha256": "39c5ae37002d0263bef564bccb729f3a619c5f9b3841aa786d6a6593a952c194",
+      "bytes": 28082
+    },
+    {
+      "path": "crates/nextora-engine/src/sparse_attention.rs",
+      "sha256": "0aa5d859bcee504d94225a1e33711742a1382e0e905f51f6b13f662f3a3b3df8",
+      "bytes": 10007
+    },
+    {
+      "path": "crates/nextora-engine/src/speculative.rs",
+      "sha256": "75efe2995b5d21a7650966d4260114d15a474851108b485b688a5466a9b80744",
+      "bytes": 20766
+    },
+    {
+      "path": "crates/nextora-engine/src/tokenizer.rs",
+      "sha256": "829b6bfe8aa0854e0b2c3e309aeb43cce20a6da68701b3d72146922f47b16798",
+      "bytes": 39469
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/context.rs",
+      "sha256": "d397db5ab410128949314d4b573eb88fd72e931957d42b3d9fc8effa1b1f1505",
+      "bytes": 96924
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/facade.rs",
+      "sha256": "b1f998e0bc8fd3712fc0bddb17df4cd8d9482d8b3d3709e91171d5c02e739cca",
+      "bytes": 7581
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/qwen38.rs",
+      "sha256": "16839baf76e0b8e90a157c1f6d31926df76343fff192a9b1edc31ea485e3816d",
+      "bytes": 98034
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/resident.rs",
+      "sha256": "95c463e0ee1c548801bce60ce68fbe8e3ce278f26dcc4e825887b7e0cff61f6e",
+      "bytes": 158977
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/sparse_attention.spv",
+      "sha256": "cd83295b14a732640a3e4d0da1bd2d5252443a6c8958bf32074aa2499bb250a9",
+      "bytes": 21308
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/sparse_attention_tests.rs",
+      "sha256": "a0e9f7450a68b9bd68129025a5be5f5757c0334dc20ea1db30c8b4839f50e558",
+      "bytes": 9380
+    },
+    {
+      "path": "crates/nextora-engine/src/vulkan/speculative_gpu_tests.rs",
+      "sha256": "d800e9805b4a89a108bc823698c9eb54aca88492c0320a61e328eb5d39cae36e",
+      "bytes": 7877
+    },
+    {
+      "path": "scripts/benchmark-backends.py",
+      "sha256": "0059408bee189c63acacf8802c901099ea94bf1088e40591e3de54a4bd2a1f33",
+      "bytes": 19130
+    },
+    {
+      "path": "scripts/build-sparse-attention.py",
+      "sha256": "1f61ce170d0cc0cdd10ef1be630503b4eecbb69d25d8009d8d6814c9fcd40590",
+      "bytes": 2541
+    },
+    {
+      "path": "scripts/convert_dspark.py",
+      "sha256": "446c61292ac60e19d1d71ed5ad1dbddc7e378b172b9e059e4c85311388a56be9",
+      "bytes": 17130
+    },
+    {
+      "path": "scripts/make_dspark_fixture.py",
+      "sha256": "25683b990d72e058674bf0d6472479352d64260718d0fca235bbad5461e706bf",
+      "bytes": 17248
+    },
+    {
+      "path": "scripts/make_minicpm5_fixture.py",
+      "sha256": "308d7219e601c1582a5b9eca77a139c8f02c89499e95a4c0c31283358183ac96",
+      "bytes": 12046
+    },
+    {
+      "path": "scripts/test-benchmark-backends.py",
+      "sha256": "d4f6d2bef04bcade9c12632e0227b95116dbe3bb558b74bc5c60509f5d6a0699",
+      "bytes": 7816
+    },
+    {
+      "path": "scripts/test-convert-dspark.py",
+      "sha256": "f2b25c075fdc0d9f4445905646bbb68396d53a26761603466f05ec0ff42b1beb",
+      "bytes": 14023
+    },
+    {
+      "path": "tests/fixtures/dspark-qwen3-4b.manifest.json",
+      "sha256": "5e2a8be176c0c20b25d9a4a85b1057004591e88aee11c402733dc54b2f7ddfbd",
+      "bytes": 13980
+    },
+    {
+      "path": "tests/fixtures/tiny-dspark-bf16.gguf",
+      "sha256": "a241bfb555913fb4df3b43966e9420632ecd2efda055cea68778c90dda4470ff",
+      "bytes": 74368
+    },
+    {
+      "path": "tests/fixtures/tiny-dspark-target.gguf",
+      "sha256": "0774bd2ce34cee33e2fa7021faf3ea43189c9521c3ac4ef9f505e256b423a7b1",
+      "bytes": 155808
+    },
+    {
+      "path": "tests/fixtures/tiny-dspark.gguf",
+      "sha256": "c55e42c4a30a97c2f5b3d27bc4043173280827c78101ea13fd9211adcd19b0fa",
+      "bytes": 145152
+    },
+    {
+      "path": "tests/fixtures/tiny-dspark.reference.json",
+      "sha256": "4bf46e464112e01fd3b0150a951df968d0066fd3321702fc7af028b004225935",
+      "bytes": 251758
+    },
+    {
+      "path": "tests/fixtures/tiny-minicpm5.gguf",
+      "sha256": "72604670622bc6c4ed0e255132d258a0951dce0ef2e8a88800ca7d115bccfa46",
+      "bytes": 39744
+    },
+    {
+      "path": "tests/fixtures/tiny-minicpm5.reference.json",
+      "sha256": "5fef3404f149372aeff858bbe432171b9ea8c7c96b4bcb0074e27a9e397ceb99",
+      "bytes": 81264
+    }
+  ],
+  "source_manifest_sha256": "37ea8d93b90c299cf36405eb30f1648c0d86bf76afc1fb4e9279dd6b86a55fca",
+  "rust_and_vulkan_tests": [
+    {
+      "name": "default",
+      "command": "cargo test --locked -p nextora-engine --lib --bins",
+      "passed": 224,
+      "failed": 0,
+      "ignored": 42,
+      "log_sha256": "bcc387df19d36ff55baadd1fc0a8f4d934d0f10f9d1eb2a8029c50e06455995e"
+    },
+    {
+      "name": "all_features",
+      "command": "cargo test --locked -p nextora-engine --all-features --lib --bins",
+      "passed": 227,
+      "failed": 0,
+      "ignored": 44,
+      "log_sha256": "edd2b2818bafd630df40cd0045a4145feab0b01fb67f76e726041600e722074d"
+    },
+    {
+      "name": "legacy_alias",
+      "command": "cargo test --locked -p nextora-cli --bin nextora-cli",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "06e3a3e7f6c5a44eadcd6456aad76a522ceecd700cc6e54c0d1653cf5d442356"
+    },
+    {
+      "name": "sparse_vulkan",
+      "command": "all-feature test binary: sparse_flash --ignored --test-threads=1; NEXTORA_VULKAN_TEST=1, software ICD",
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "093f4640da16f1390417738a0b5574019a03b3178835a5b9264015c00dfc830b"
+    },
+    {
+      "name": "speculative_vulkan",
+      "command": "all-feature test binary: speculative --ignored --test-threads=1; NEXTORA_VULKAN_TEST=1, software ICD",
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "2ffe3d097d9f55c2de8124db3d2a89699e87fa812ce2fa5ad771e02428783148"
+    }
+  ],
+  "source_checks": [
+    {
+      "command": "python scripts/test-benchmark-backends.py",
+      "status": "passed",
+      "output": "......\n----------------------------------------------------------------------\nRan 6 tests in 0.011s\n\nOK"
+    },
+    {
+      "command": "python scripts/test-benchmark-concurrency.py",
+      "status": "passed",
+      "output": "....\n----------------------------------------------------------------------\nRan 4 tests in 0.001s\n\nOK"
+    },
+    {
+      "command": "python scripts/test-convert-dspark.py",
+      "status": "passed",
+      "output": "............\n----------------------------------------------------------------------\nRan 12 tests in 0.822s\n\nOK"
+    },
+    {
+      "command": "python scripts/make_minicpm5_fixture.py tests/fixtures/tiny-minicpm5.gguf --check",
+      "status": "passed",
+      "output": "MiniCPM5 fixture and reference match the deterministic generator"
+    },
+    {
+      "command": "python scripts/make_dspark_fixture.py --check",
+      "status": "passed",
+      "output": "DSpark fixture, target, and independent reference match the deterministic generator"
+    }
+  ],
+  "cli": {
+    "status": "passed",
+    "checks_passed": 21,
+    "checks": [
+      "Capabilities identify implemented independent backends separately from unverified target-GPU performance",
+      "Independent loader validates the actual committed GGUF and reports inspection without compute",
+      "Model-fit inspects real GGUF geometry, rejects invalid input, and never claims conversion or GPU-fit success",
+      "Model-level source/candidate logit comparison reports exact fixture parity without exporting prompts",
+      "Actual MoE CPU generation produces complete output and distinguishes output tokens from decode steps",
+      "Standard-input Unicode prompts preserve UTF-8 bytes and LF/CRLF line endings",
+      "Backend selection is explicit and never silently falls back to Strata",
+      "Prompt plus requested output must fit the configured context before generation",
+      "Empty prompts and zero output reservations are rejected",
+      "Auto without Vulkan executes CPU inference, reports its reason and uses the CPU host-state reservation",
+      "Hardware doctor remains readable on a host without a Vulkan driver",
+      "Explicit Vulkan and auto with explicit GPU settings fail instead of silently ignoring the requested configuration",
+      "Relabeling a Qwen3 fixture as qwen4exp fails mandatory architecture-metadata validation",
+      "Truncated GGUF tensor payload is rejected by the independent loader",
+      "Four independent CPU sequences execute within two worker threads with reproducible token checksums",
+      "Benchmark excludes warmup/load/tokenization and derives rates from paired measured durations and executed steps",
+      "Saved benchmark JSON exactly matches the reported samples",
+      "Invalid concurrency and warmup settings fail explicitly",
+      "Benchmark report output equal to the input checkpoint is rejected with all model bytes preserved",
+      "Benchmark report output hard-linked to the input checkpoint is rejected without modifying either path",
+      "Historical nextora-cli executable aliases the same native engine and executes generation"
+    ],
+    "checks_skipped": 0
+  },
+  "api": {
+    "status": "passed",
+    "checks_passed": 30,
+    "checks": [
+      "Bearer authentication is enforced",
+      "Insight is authenticated and starts with truthful empty evidence",
+      "Catalogue exposes supported complete models and excludes malformed files",
+      "Native model execution returns exact nonstreaming output and usage",
+      "Insight exposes measured completed-request tokens without prompt or model text",
+      "Exact executed prefix is reused; the final sampled but unexecuted token is excluded",
+      "Changed conversation history resets state without reusing unrelated context",
+      "Context preview uses the actual model template and tokenizer",
+      "SSE has stable response identity, exact output and requested usage=False",
+      "SSE has stable response identity, exact output and requested usage=True",
+      "Stop strings are withheld from the response",
+      "Model mismatch, unsupported decoding controls, images and oversize reservations fail before inference",
+      "Actual prompt-plus-output overflow is rejected by preview and generation before admission",
+      "Model mutations require JSON transport",
+      "Failed model replacement restores the previous model and reopens admission",
+      "Idle model switching selects a different independently loaded model",
+      "Generated XML tool call becomes an OpenAI function call with an ID and JSON arguments",
+      "Assistant tool calls and matching tool results survive the next template turn",
+      "SSE function-call delta includes its index, ID and arguments",
+      "Literal reasoning/tool tags in code remain text when no matching protocol is active",
+      "Incremental SSE preserves Unicode and literal code across generated tokens",
+      "A stop crossing generated-token boundaries is withheld without truncating prior Unicode",
+      "Completed and rejected requests leave no admission permits behind",
+      "Capacity 1 removes a disconnected queued request before admission",
+      "Capacity1 executes real independent requests, queues overflow and admits waiting work after cancellation",
+      "Capacity1 cancellation releases active and queued resources",
+      "Capacity 4 removes a disconnected queued request before admission",
+      "Capacity4 executes real independent requests, queues overflow and admits waiting work after cancellation",
+      "Capacity4 cancellation releases active and queued resources",
+      "Waiting request deadline returns504 and removes its queue entry"
+    ],
+    "checks_skipped": 0
+  },
+  "additional_serving": {
+    "hub": "Hub checks passed: verified search, explicit download and load, hash failure, cancellation, space preflight and snapshot protection.",
+    "dense": "Served dense qwen3: tiny-qwen3.gguf scan\u2192Prepare\u2192Use\u2192chat\u2192saved profile\nServed dense qwen35: tiny-qwen35.gguf scan\u2192Prepare\u2192Use\u2192chat\u2192saved profile\nServed dense qwen35: tiny-qwen35-mtp.gguf scan\u2192Prepare\u2192Use\u2192chat\u2192saved profile\nDense serving regression passed: Qwen3 dense, Qwen3.5, Qwen3.5+MTP, real chat, restoration, restart and saved-profile reuse. CPU fixtures only."
+  },
+  "experimental_cli": {
+    "status": "passed",
+    "checks": {
+      "dspark-f32": {
+        "baseline_equal": true,
+        "tokens": 11,
+        "target_steps": 10
+      },
+      "dspark-bf16": {
+        "baseline_equal": true,
+        "tokens": 11,
+        "target_steps": 10
+      },
+      "dspark-confidence": {
+        "baseline_equal": true,
+        "tokens": 11,
+        "target_steps": 10
+      },
+      "prompt-lookup": {
+        "baseline_equal": true,
+        "tokens": 11
+      },
+      "minicpm5": {
+        "auto_backend": "cpu",
+        "explicit_vulkan_rejected": true
+      }
+    },
+    "binary_sha256": "f240a98be1e36fe76a917a3eef56bf7b9f036b2bb073a319768101140eaffb7e"
+  },
+  "native_benchmark_smoke": {
+    "schema": "nextora.performance_lab.v1",
+    "backend": "cpu",
+    "prompt_tokens": 4,
+    "workload": {
+      "prompt_tokens": 4,
+      "decode_steps": 8,
+      "native_context_capacity": 32,
+      "llama_decode_depth": 4,
+      "threads": 2,
+      "kv_precision": "f32",
+      "reps": 3,
+      "external_rounds": 1,
+      "batch": 512,
+      "ubatch": 512,
+      "external_flash_attention": "off"
+    },
+    "identical_greedy_checksums": true,
+    "samples": 3,
+    "external_runs": 0,
+    "performance_claim": false
+  },
+  "release_build": {
+    "command": "cargo build --release --locked --workspace --all-features",
+    "status": "passed",
+    "log_sha256": "5682f829991bfd059d4e407c4ce37c44dc19e4de54112950082a6e98b3a18b97",
+    "binaries": [
+      {
+        "name": "nextora",
+        "bytes": 11283968,
+        "sha256": "f240a98be1e36fe76a917a3eef56bf7b9f036b2bb073a319768101140eaffb7e"
+      },
+      {
+        "name": "nextora-cli",
+        "bytes": 11284152,
+        "sha256": "5ee9acb1da1ad75a8a2069502f178db82bc93e0d8536d6f5a460fba67a996137"
+      }
+    ]
+  },
+  "shader": {
+    "path": "crates/nextora-engine/src/vulkan/sparse_attention.spv",
+    "sha256": "cd83295b14a732640a3e4d0da1bd2d5252443a6c8958bf32074aa2499bb250a9",
+    "source_reproduction": "byte exact with glslang 15.2.0",
+    "validation": "spirv-val --target-env vulkan1.1 passed"
+  },
+  "limits": [
+    "No Windows execution or physical RX 9070 XT/ROCm measurement in this run.",
+    "No full pretrained MiniCPM5 or Qwen3/DSpark-pair inference; official DSpark config/header only.",
+    "Learned DSpark is CPU drafter plus serial CPU/hybrid dense Qwen3 target; no resident learned Vulkan graph or speedup claim.",
+    "Prompt-lookup dense Vulkan batches submissions; token graphs remain sequential.",
+    "No benchmark performance comparison or quality claim follows from synthetic/software tests.",
+    "GitHub Actions results are separate and must be read from the pull request."
+  ]
+}

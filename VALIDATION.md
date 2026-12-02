@@ -1,4 +1,80 @@
-> **Migration note (20 November 2026):** The previous native/Strata parity reports in this file describe the earlier two-runtime repository. The current PR #9 removes the Strata runtime and relies on independent native numerical tests. New merged-branch CI is required before treating the consolidation as validated.\n\n# Nextora 0.9.1 validation record
+# Nextora validation record
+
+## On-demand model routing, 2 December 2026
+
+The optional router now supports registered dense Qwen3 CPU/Vulkan models with
+coalesced cold loading, exact-ID/task-alias selection, shared memory admission,
+safe eviction and per-model state ownership. Local validation passed **256
+all-feature Rust tests**, the dedicated **two-model Vulkan gate**, **25 CPU and
+25 software-Vulkan router checks**, **30 existing API checks** and **21 existing
+CLI checks**. Both optimized all-feature executables built.
+
+Local Chromium was blocked before page launch by an OS socket restriction;
+no local UI pass is claimed. Hosted Linux CI passed the complete browser step,
+including the router suite, for the production implementation revision. The
+dated record distinguishes this from the current PR head's CI result.
+
+See the [completion record](docs/validation/router-2026-12-02.md),
+[structured evidence and source hashes](docs/validation/router-2026-12-02.json)
+and [router configuration guide](docs/MODEL-ROUTER.md). Fixtures are synthetic;
+physical GPU performance and pretrained quality remain unverified. Host
+reservations are planning allowances rather than total process RSS.
+
+## Learned Vulkan DSpark and sampling, 1 December 2026
+
+The completed CLI path includes a resident Vulkan drafter, resident target taps
+and bounded verification, stochastic residual acceptance, and per-request
+confidence calibration with measured latency adaptation. Local validation passed
+240 default and 243 all-feature Rust tests, nine explicitly executed software
+Vulkan tests, 20 learned CLI checks, 21 standard CLI checks and 30 HTTP checks.
+Both all-feature release executables built; strict converter/download tests and
+fixture/shader reproduction passed.
+
+The complete official BF16 drafter passed independent numerical comparison over
+2,127,104 logits with all 14 full-block argmax IDs equal. A separately scoped
+published-vocabulary tokenizer comparison passed 133,682 cases. These do not
+establish full pretrained target-pair/MiniCPM5 MoE quality or physical GPU speed.
+
+See the [dated completion record](docs/validation/dspark-vulkan-2026-12-01.md),
+[structured evidence](docs/validation/dspark-vulkan-2026-12-01.json),
+[complete learned CLI report](docs/validation/dspark-cli-2026-12-01.json) and
+[pretrained scope/reproduction](docs/validation/pretrained-parity-2026-12-01.md).
+
+## Experimental performance lab, 30 November 2026
+
+The recovered feature branch passed 224 default and 227 all-feature Linux Rust
+tests, 21 release CLI checks, 30 HTTP checks and four explicitly run software
+Vulkan tests. MiniCPM5 and learned DSpark use independent numerical fixtures,
+including full BF16 draft execution. The backend comparison runner passed its
+evidence tests and a real native CPU smoke. Both release executables built.
+
+See the [complete validation record](docs/validation/performance-lab-2026-11-30.md)
+and [structured evidence](docs/validation/performance-lab-2026-11-30.json) for
+commands, checked source hashes, detailed coverage and limits. Pretrained-pair
+parity, Windows execution and physical RX 9070 XT/ROCm speed are unverified in
+that historical run; learned DSpark used serial CPU/hybrid target verification
+before the 1 December completion above.
+
+## Integrated model setup and Vulkan decode, 24 November 2026
+
+The integrated source on top of `5ead89a` passed 197 Linux and 196 Windows
+Rust tests. The Linux release build passed 21 CLI checks, 30 HTTP checks and
+79 desktop/mobile UI checks. The model setup suites exercised Hub downloads
+against a local fixture server, per-model tuning in a separate worker, service
+restoration, explicit activation, chat and live Insight. Seven long-context
+UI checks covered model eligibility and saved settings.
+
+On Windows the RX 9070 XT matched the original F32 attention kernels at
+40,959 and 40,960 populated positions. At 40,960 positions the comparison
+covered all 1,310,720 scores and 4,096 weighted outputs. All eight shipped shader
+modules rebuilt byte-for-byte from the checked-in shader sources. For
+checkpoint, driver, cache and throughput details, see the
+[AMD performance record](docs/AMD-PERFORMANCE.md).
+
+## Historical checks
+
+The records below include results obtained before the independent runtime
+replaced the former two-runtime implementation.
 
 Validated 17 November 2026. The independent package is `nextora-engine` 0.2.1;
 the encompassing project is Nextora 0.9.1.

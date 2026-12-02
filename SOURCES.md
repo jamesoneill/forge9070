@@ -1,5 +1,34 @@
 # Primary sources
 
+## Experimental performance lab, 30 November 2026
+
+Primary contracts reviewed for the independent native implementation:
+
+- MiniCPM5 graph and conversion, llama.cpp commit
+  `81a22ceb7bf3026860664cc08d8918849c7ad65d`:
+  https://github.com/ggml-org/llama.cpp/blob/81a22ceb7bf3026860664cc08d8918849c7ad65d/src/models/minicpm5-moe.cpp
+  https://github.com/ggml-org/llama.cpp/blob/81a22ceb7bf3026860664cc08d8918849c7ad65d/conversion/minicpm.py
+  https://github.com/ggml-org/llama.cpp/blob/81a22ceb7bf3026860664cc08d8918849c7ad65d/src/llama-vocab.cpp
+- External benchmark flags and JSON evidence:
+  https://github.com/ggml-org/llama.cpp/tree/81a22ceb7bf3026860664cc08d8918849c7ad65d/tools/llama-bench
+- DeepSpec draft backbone, vanilla Markov head, confidence head, context taps
+  and anchor/proposal conventions, commit `005e03b81cec38b7da6399833d609ee89a2587f2`:
+  https://github.com/deepseek-ai/DeepSpec/tree/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/modeling/dspark
+  https://github.com/deepseek-ai/DeepSpec/tree/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/eval/dspark
+- Official DSpark Qwen3-4B block-7 config and tensor header, pinned revision:
+  https://huggingface.co/deepseek-ai/dspark_qwen3_4b_block7/tree/3457dff1417cb84927f6098a5fcb7cee85c934b7
+- Online softmax and tiled exact attention equations:
+  https://arxiv.org/abs/1805.02867
+  https://arxiv.org/abs/2205.14135
+- Vulkan synchronization and memory dependencies:
+  https://docs.vulkan.org/spec/latest/chapters/synchronization.html
+
+Native Rust/shader code and synthetic fixtures are independently implemented.
+No external engine or model-repository Python code executes as a runtime
+fallback. Upstream benchmarks are not measurements of this implementation.
+
+## Historical source review
+
 Reviewed 16 November 2026. The source snapshot used by this project is pinned in
 `UPSTREAM.json`; external documentation may evolve.
 

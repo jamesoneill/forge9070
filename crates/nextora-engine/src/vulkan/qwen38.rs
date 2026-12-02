@@ -4,6 +4,9 @@
 //! and a small FFN input are read at layer boundaries; the latter permits exact
 //! CPU execution of an expert when its packed working set cannot fit the GPU
 //! budget. Cold PLE and token-embedding rows are gathered lazily on the host.
+#[cfg(all(test, feature = "experimental-sparse-attention"))]
+#[path = "sparse_attention_tests.rs"]
+mod sparse_attention_tests;
 #[path = "prefetch.rs"]
 mod prefetch;
 use prefetch::Prefetcher;
@@ -335,9 +338,22 @@ fn record(commands: &Commands, graph: &Graph, position: usize) {
 
 impl QwenGpuModel {
     pub fn load(source: Arc<Gguf>, context: usize, options: DeviceOptions) -> Result<Self> {
-        let plan = Qwen38::load(Arc::clone(&source), context, Arc::new(CpuMatvec))?;
+        Self::load_with_progress(source, context, options, &|_, _, _, _, _| {})
+    }
+
+    pub(crate) fn load_with_progress(
+        source: Arc<Gguf>,
+        context: usize,
+        options: DeviceOptions,
+        progress: super::UploadProgress<'_>,
+    ) -> Result<Self> {
+        let plan = Qwen38::load(source, context, Arc::new(CpuMatvec))?;
         let cache = GpuMatvecExecutor::new(options)?;
         let device = cache.device();
+        ensure!(
+            !plan.architecture.sparse_flash_attention || device.sparse_flash_available(),
+            "requested experimental sparse Flash Attention shader is unavailable on this adapter"
+        );
         let max_x = device.properties.limits.max_compute_work_group_count[0] as usize;
         for layer in &plan.layers {
             if let Mixer::Attn(attention) = &layer.mixer {
@@ -412,6 +428,14 @@ impl QwenGpuModel {
         }
         let mut dense = BTreeMap::new();
         let mut fixed_bytes = 0usize;
+        let matrix_count = names.len();
+        progress(
+            "Uploading fixed GPU projections",
+            "tensors",
+            0,
+            matrix_count,
+            0,
+        );
         for name in names {
             let tensor = plan.source.tensor(&name)?;
             ensure!(
@@ -453,7 +477,21 @@ impl QwenGpuModel {
                     parts,
                 },
             );
+            progress(
+                "Uploading fixed GPU projections",
+                "tensors",
+                dense.len(),
+                matrix_count,
+                device.uploads.load(Ordering::Relaxed),
+            );
         }
+        progress(
+            "Uploading GPU layer constants",
+            "layers",
+            0,
+            plan.layers.len(),
+            device.uploads.load(Ordering::Relaxed),
+        );
         let mut extra = BTreeMap::new();
         let mut upload = |name: String, values: &[f32]| -> Result<()> {
             let buffer = device.upload(bytes_of_f32(values))?;
@@ -490,6 +528,13 @@ impl QwenGpuModel {
                 upload(format!("{i}/pcn"), &ple.convolution_norm)?;
                 upload(format!("{i}/pc"), &ple.convolution)?;
             }
+            progress(
+                "Uploading GPU layer constants",
+                "layers",
+                i + 1,
+                plan.layers.len(),
+                device.uploads.load(Ordering::Relaxed),
+            );
         }
         let prefetch = Prefetcher::new(
             Arc::clone(&plan.source),
@@ -526,6 +571,8 @@ impl QwenGpuModel {
     pub fn memory_stats(&self) -> Value {
         let mut value = self.cache.stats();
         value["execution"] = json!("qwen38_gpu_state_with_bounded_expert_cache");
+        value["sparse_flash_attention_enabled"] = json!(self.plan.architecture.sparse_flash_attention);
+        value["sparse_flash_attention_performance_verified"] = json!(false);
         value["synchronous_projection_transfers"] = json!(false);
         value["layer_boundary_readbacks"] = json!(true);
         value["fixed_projection_payload_bytes"] = json!(self.fixed_bytes);
@@ -778,6 +825,20 @@ impl QwenGpuModel {
         } else {
             c.context_length
         };
+        let sparse_flash = a.sparse_flash_attention;
+        let flash_chunks = cell_capacity.div_ceil(crate::sparse_attention::CHUNK_CELLS);
+        let flash_partial_elements = if sparse_flash {
+            crate::sparse_attention::partial_elements(
+                crate::sparse_attention::Shape {
+                    heads: c.head_count,
+                    kv_heads: c.head_count_kv,
+                    width: c.head_dim,
+                },
+                cell_capacity,
+            )?
+        } else {
+            0
+        };
         let specs = [
             ("dummy", 1),
             ("status", 1),
@@ -795,7 +856,7 @@ impl QwenGpuModel {
             ("k", kwidth),
             ("v", kwidth),
             ("attn", qwidth),
-            ("scores", c.head_count * cell_capacity),
+            ("scores", if sparse_flash { 1 } else { c.head_count * cell_capacity }),
             ("iq", (a.indexer_heads * a.indexer_head_width).max(1)),
             ("ik", a.indexer_head_width.max(1)),
             ("pooltmp", a.indexer_head_width.max(1)),
@@ -854,7 +915,8 @@ impl QwenGpuModel {
             .iter()
             .map(|(_, n)| *n)
             .sum::<usize>()
-            .checked_add(layer_floats)
+            .checked_add(flash_partial_elements)
+            .and_then(|v| v.checked_add(layer_floats))
             .and_then(|v| {
                 v.checked_add(history_floats + 2 * n + readback_floats + c.experts_per_token * n)
             })
@@ -881,6 +943,12 @@ impl QwenGpuModel {
         let mut scratch = BTreeMap::new();
         for (name, count) in specs {
             scratch.insert(name, self.device.storage(float_bytes(count.max(1))?)?);
+        }
+        if sparse_flash {
+            scratch.insert(
+                "flash_partials",
+                self.device.storage(float_bytes(flash_partial_elements)?)?,
+            );
         }
         let mut layers = Vec::with_capacity(c.block_count);
         for layer in &self.plan.layers {
@@ -1486,7 +1554,55 @@ impl QwenGpuModel {
                         groups,
                         Dynamic::Position(2),
                     )?;
-                    if weights.indexer.is_some() {
+                    if weights.indexer.is_some() && sparse_flash {
+                        let p = Push::new(135)
+                            .n(0, cell_capacity)?
+                            .n(1, c.head_count)?
+                            .n(2, c.head_count_kv)?
+                            .n(3, c.head_dim)?
+                            .n(4, flash_chunks)?
+                            .n(5, 1)?;
+                        add(
+                            &mut initial_commands,
+                            &mut graph,
+                            p,
+                            bind(
+                                dummy,
+                                &scratch["q"],
+                                key,
+                                &scratch["flash_partials"],
+                                value,
+                                &scratch["cells"],
+                                status,
+                            ),
+                            [flash_chunks, c.head_count, 1],
+                            Dynamic::SparseAttention,
+                        )?;
+                        let p = Push::new(136)
+                            .n(0, cell_capacity)?
+                            .n(1, c.head_count)?
+                            .n(2, c.head_count_kv)?
+                            .n(3, c.head_dim)?
+                            .n(4, flash_chunks)?
+                            .n(5, 1)?;
+                        let groups = group(&initial_commands, c.head_count)?;
+                        add(
+                            &mut initial_commands,
+                            &mut graph,
+                            p,
+                            bind(
+                                dummy,
+                                &scratch["flash_partials"],
+                                dummy,
+                                &scratch["attn"],
+                                dummy,
+                                &scratch["cells"],
+                                status,
+                            ),
+                            groups,
+                            Dynamic::SparseAttention,
+                        )?;
+                    } else if weights.indexer.is_some() {
                         let p = Push::new(133)
                             .n(0, cell_capacity)?
                             .n(1, c.head_count)?
@@ -2352,6 +2468,11 @@ mod tests {
             DeviceOptions {
                 device_index: None,
                 allow_software: true,
+                fast_math: false,
+                direct_experts: None,
+        kv_precision: crate::vulkan::KvPrecision::F32,
+        kv_placement: crate::vulkan::KvPlacement::Gpu,
+        host_memory_budget_bytes: 0,
                 memory_budget_bytes: 8 * 1024 * 1024,
             },
         )
@@ -2466,6 +2587,11 @@ mod tests {
             DeviceOptions {
                 device_index: None,
                 allow_software: true,
+                fast_math: false,
+                direct_experts: None,
+        kv_precision: crate::vulkan::KvPrecision::F32,
+        kv_placement: crate::vulkan::KvPlacement::Gpu,
+        host_memory_budget_bytes: 0,
                 memory_budget_bytes: 512 * 1024 * 1024,
             },
         )

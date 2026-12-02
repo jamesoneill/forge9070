@@ -1,0 +1,151 @@
+#version 450
+// MIT-licensed native QSA online softmax. Isolated from the default shaders.
+// One 128-lane workgroup computes a 512-cell partial for one query head.
+layout(local_size_x=128) in;
+layout(set=0,binding=1,std430) readonly buffer InputA { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer InputB { float b[]; };
+layout(set=0,binding=3,std430) writeonly buffer OutputC { float c[]; };
+layout(set=0,binding=4,std430) readonly buffer InputD { float d[]; };
+layout(set=0,binding=5,std430) readonly buffer Cells { float cells[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Parameters {
+    uint op; uint capacity; uint heads; uint kv_heads;
+    uint width; uint chunks; uint tokens; uint unused0;
+    float unused1; float unused2; uint unused3; uint unused4;
+    uint unused5; uint unused6; uint groups_x; uint flags;
+} p;
+const uint TILE=16u;
+const uint CHUNK=512u;
+const float LOWEST=-3.402823466e38;
+shared float reduction[128];
+shared float weights[16];
+shared uint token_ids[16];
+shared float state[3];
+shared uint bad;
+bool finite(float value) { return !isnan(value) && !isinf(value); }
+void invalid() { atomicOr(status[0],1u); }
+float checked(float value) { if(!finite(value)) invalid(); return value; }
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    // Uniform checks precede divisions and all workgroup barriers.
+    if(p.heads==0u || p.kv_heads==0u || p.heads%p.kv_heads!=0u
+       || p.width==0u || p.width>256u || p.capacity==0u
+       || p.chunks!=(p.capacity-1u)/CHUNK+1u || p.tokens==0u) {
+        if(lane==0u) invalid();
+        return;
+    }
+    if(p.op==135u) {
+        uint chunk=gl_WorkGroupID.x, head=gl_WorkGroupID.y;
+        if(head>=p.heads || chunk>=p.chunks) return;
+        float count_value=cells[0];
+        if(!finite(count_value) || count_value<1.0 || count_value>float(p.capacity)
+           || floor(count_value)!=count_value) {
+            if(lane==0u) invalid();
+            return;
+        }
+        uint count=uint(count_value);
+        uint kv_head=head/(p.heads/p.kv_heads);
+        uint result=(head*p.chunks+chunk)*(p.width+2u);
+        uint begin=chunk*CHUNK, end=min(begin+CHUNK,count);
+        float value0=0.0, value1=0.0;
+        if(lane==0u) { state[0]=LOWEST; state[1]=0.0; state[2]=0.0; }
+        barrier();
+        for(uint base=begin; base<end; base+=TILE) {
+            uint tile_count=min(TILE,end-base);
+            if(lane==0u) bad=0u;
+            barrier();
+            // Check order across tile/chunk boundaries too.
+            if(lane<tile_count) {
+                uint slot=base+lane;
+                float token=cells[slot+1u];
+                if(!finite(token) || token<0.0 || token>=float(p.tokens)
+                   || floor(token)!=token || (slot>0u && token<=cells[slot])) {
+                    atomicOr(bad,1u);
+                } else {
+                    token_ids[lane]=uint(token);
+                }
+            }
+            barrier();
+            if(bad!=0u) { if(lane==0u) invalid(); return; }
+            uint token_lane=lane/8u, coordinate_lane=lane%8u;
+            float dot_product=0.0;
+            if(token_lane<tile_count) {
+                uint key_base=(token_ids[token_lane]*p.kv_heads+kv_head)*p.width;
+                for(uint i=coordinate_lane; i<p.width; i+=8u) {
+                    dot_product+=a[head*p.width+i]*b[key_base+i];
+                }
+            }
+            reduction[lane]=dot_product;
+            barrier();
+            // Eight ordinary shared-memory lanes reduce each selected dot.
+            for(uint stride=4u; stride>0u; stride>>=1u) {
+                if(coordinate_lane<stride) reduction[lane]+=reduction[lane+stride];
+                barrier();
+            }
+            if(coordinate_lane==0u && token_lane<tile_count) {
+                float score=reduction[lane]*inversesqrt(float(p.width));
+                if(!finite(score)) atomicOr(bad,1u);
+                weights[token_lane]=score;
+            }
+            barrier();
+            if(bad!=0u) { if(lane==0u) invalid(); return; }
+            if(lane==0u) {
+                float maximum=state[0];
+                for(uint j=0u; j<tile_count; ++j) maximum=max(maximum,weights[j]);
+                float correction=state[1]==0.0 ? 0.0 : exp(state[0]-maximum);
+                float denominator=state[1]*correction;
+                for(uint j=0u; j<tile_count; ++j) {
+                    weights[j]=exp(weights[j]-maximum);
+                    denominator+=weights[j];
+                }
+                state[0]=maximum; state[1]=denominator; state[2]=correction;
+            }
+            barrier();
+            value0*=state[2]; value1*=state[2];
+            for(uint j=0u; j<tile_count; ++j) {
+                uint value_base=(token_ids[j]*p.kv_heads+kv_head)*p.width;
+                if(lane<p.width) value0+=weights[j]*d[value_base+lane];
+                if(lane+128u<p.width) value1+=weights[j]*d[value_base+lane+128u];
+            }
+            barrier();
+        }
+        // An empty trailing chunk contributes zero denominator and vector.
+        if(lane==0u) { c[result]=state[0]; c[result+1u]=checked(state[1]); }
+        if(lane<p.width) c[result+2u+lane]=checked(value0);
+        if(lane+128u<p.width) c[result+130u+lane]=checked(value1);
+    } else if(p.op==136u) {
+        uint head=gl_WorkGroupID.x+gl_WorkGroupID.y*p.groups_x;
+        if(head>=p.heads) return;
+        if(lane==0u) {
+            float maximum=LOWEST; bad=0u;
+            for(uint chunk=0u; chunk<p.chunks; ++chunk) {
+                uint start=(head*p.chunks+chunk)*(p.width+2u);
+                float denominator=a[start+1u];
+                if(!finite(denominator) || denominator<0.0) bad=1u;
+                if(denominator>0.0) {
+                    if(!finite(a[start])) bad=1u;
+                    maximum=max(maximum,a[start]);
+                }
+            }
+            float denominator=0.0;
+            for(uint chunk=0u; chunk<p.chunks; ++chunk) {
+                uint start=(head*p.chunks+chunk)*(p.width+2u);
+                if(a[start+1u]>0.0) denominator+=a[start+1u]*exp(a[start]-maximum);
+            }
+            if(!finite(denominator) || denominator<=0.0) bad=1u;
+            state[0]=maximum; state[1]=denominator;
+        }
+        barrier();
+        if(bad!=0u) { if(lane==0u) invalid(); return; }
+        for(uint i=lane; i<p.width; i+=128u) {
+            float result=0.0;
+            for(uint chunk=0u; chunk<p.chunks; ++chunk) {
+                uint start=(head*p.chunks+chunk)*(p.width+2u);
+                if(a[start+1u]>0.0) result+=a[start+2u+i]*exp(a[start]-state[0]);
+            }
+            c[head*p.width+i]=checked(result/state[1]);
+        }
+    } else {
+        if(lane==0u) invalid();
+    }
+}

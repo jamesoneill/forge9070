@@ -159,7 +159,7 @@ fn target_gpu_budget(gpu_mib: Option<u64>, headroom_percent:u8) -> Result<Value>
 }
 
 pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
-    ensure!((128..=131072).contains(&args.ctx), "ctx must be 128..=131072");
+    ensure!((128..=1048576).contains(&args.ctx), "ctx must be 128..=1048576");
     ensure!((1..=4).contains(&args.requests), "requests must be 1..=4");
     ensure!((5..=50).contains(&args.gpu_headroom_percent), "GPU headroom percentage must be in 5..=50");
     ensure!(args.target_vram_mib.is_none_or(|x| x>0), "target VRAM must be positive");
@@ -170,7 +170,7 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
     let mapped=u64::try_from(model.mapped_bytes())?;
     let desired=args.target_file_mib.map(|n|n.checked_mul(MIB).context("target file size overflow")).transpose()?;
     let arch=model.meta.get("general.architecture").and_then(|v|v.as_str()).unwrap_or("unknown");
-    let native_arch=matches!(arch, "qwen3"|"qwen3moe"|"qwen4exp");
+    let native_arch=crate::supports_architecture(arch);
     let theoretical=estimate_candidates(&model.tensors,mapped,payload,model.alignment,desired)?;
     let hardware=crate::runtime::hardware_report();
     let eligible=hardware["adapters"].as_array().into_iter().flatten()
@@ -184,9 +184,10 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
     let host_plan = crate::memory::plan(&model,args.ctx,args.requests,true,Some(0),args.ram_margin_mib)
         .map(|p|json!({"status":"planned","details":p}))
         .unwrap_or_else(|e|json!({"status":"not_available","reason":format!("{e:#}")}));
-    let gpu_plan = crate::memory::plan(&model,args.ctx,args.requests,false,Some(0),args.ram_margin_mib)
+    let gpu_plan = if crate::architecture_backends(arch).contains(&"vulkan") { crate::memory::plan(&model,args.ctx,args.requests,false,Some(0),args.ram_margin_mib)
         .map(|p|json!({"status":"planned","details":p}))
-        .unwrap_or_else(|e|json!({"status":"not_available","reason":format!("{e:#}")}));
+        .unwrap_or_else(|e|json!({"status":"not_available","reason":format!("{e:#}")}))
+    } else { json!({"status":"not_available","reason":"architecture has no enabled resident Vulkan graph"}) };
     let gpu_budget=target_gpu_budget(nominal_mib,args.gpu_headroom_percent)?;
     let classification=if !native_arch {
         "unsupported_native_architecture"
@@ -203,6 +204,7 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
         "model_path_exported":false,
         "architecture":arch,
         "native_text_architecture_supported":native_arch,
+        "native_backends":crate::architecture_backends(arch),
         "status":classification,
         "requested_context_tokens":args.ctx,
         "active_request_slots":args.requests,

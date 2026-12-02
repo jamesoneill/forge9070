@@ -1,6 +1,11 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod control;
+mod hub;
 mod insight;
+mod progress;
+mod router;
+mod tuning;
+use crate::runtime::LoadStep;
 use crate::{
     model::Step,
     protocol::{ChatRequest, ChatTemplate, Sampler, parse_output},
@@ -8,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use progress::LoadProgress;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -28,6 +34,9 @@ pub struct ServeArgs {
     /// Optional directory containing switchable local models; selection uses exact catalogue IDs.
     #[arg(long)]
     pub models_dir: Option<PathBuf>,
+    /// Immutable local registry for task aliases and memory-bounded on-demand loading.
+    #[arg(long, conflicts_with = "model")]
+    pub router_config: Option<PathBuf>,
     #[command(flatten)]
     pub backend: BackendArgs,
     #[arg(long, default_value_t = 8192)]
@@ -59,7 +68,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub open_ui: bool,
     /// Optional JSON profile. An existing profile overrides model/runtime CLI settings;
-    /// successful UI changes atomically replace it. Host, port, key and threads remain CLI-only.
+    /// successful UI changes atomically replace it. Host, port and key remain CLI-only.
     #[arg(long)]
     pub settings_file: Option<PathBuf>,
 }
@@ -131,7 +140,22 @@ impl Admission {
         stream: &TcpStream,
         prompt_tokens: usize,
     ) -> std::result::Result<Permit, (u16, &'static str)> {
+        let deadline = Instant::now() + self.state.lock().unwrap().timeout;
+        self.acquire_until(stream, prompt_tokens, deadline)
+    }
+    fn acquire_until(
+        self: &Arc<Self>,
+        stream: &TcpStream,
+        prompt_tokens: usize,
+        deadline: Instant,
+    ) -> std::result::Result<Permit, (u16, &'static str)> {
         let mut s = self.state.lock().unwrap();
+        if disconnected(stream) {
+            return Err((499, "client disconnected"));
+        }
+        if Instant::now() >= deadline {
+            return Err((504, "request waiting deadline exceeded"));
+        }
         if s.changing {
             return Err((503, "model is changing"));
         }
@@ -152,7 +176,6 @@ impl Admission {
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         s.queue.push_back(QueuedRequest { ticket, prompt_tokens });
         s.queued_prompt_tokens = queued_tokens;
-        let deadline = Instant::now() + s.timeout;
         loop {
             if disconnected(stream) {
                 s.remove_waiter(ticket);
@@ -194,21 +217,33 @@ struct ServedModel {
     default_max_tokens: usize,
     template: ChatTemplate,
     idle: Mutex<Vec<CachedSequence>>,
+    max_sequences: usize,
 }
 impl ServedModel {
-    fn load(id: String, path: &Path, args: &ServeArgs) -> Result<Arc<Self>> {
-        let model = RuntimeModel::load(path, args.ctx, &args.backend)?;
-        ensure!(
-            model.config().expert_count > 0,
-            "native coding server accepts supported sparse MoE models"
-        );
+    fn load(
+        id: String,
+        path: &Path,
+        args: &ServeArgs,
+        progress: impl Fn(LoadStep),
+    ) -> Result<Arc<Self>> {
+        let model = RuntimeModel::load_with_progress(path, args.ctx, &args.backend, &progress)?;
+        progress(LoadStep::Stage("template", "Preparing the chat template"));
+        Self::from_runtime(id, model, args.max_tokens, args.parallel)
+    }
+    fn from_runtime(
+        id: String,
+        model: RuntimeModel,
+        default_max_tokens: usize,
+        max_sequences: usize,
+    ) -> Result<Arc<Self>> {
         let template = ChatTemplate::new(&model.source)?;
         Ok(Arc::new(Self {
             id,
             model,
-            default_max_tokens: args.max_tokens,
+            default_max_tokens,
             template,
             idle: Mutex::new(vec![]),
+            max_sequences,
         }))
     }
     fn lease(self: &Arc<Self>, prompt: &[u32], cache_salt: Option<&str>) -> Result<SequenceLease> {
@@ -277,7 +312,11 @@ impl Drop for SequenceLease {
                 && state.position() == self.history.len()
                 && !self.output.logits.is_empty();
             if valid || state.reset().is_ok() {
-                self.owner.idle.lock().unwrap().push(CachedSequence {
+                let mut idle = self.owner.idle.lock().unwrap();
+                if idle.len() >= self.owner.max_sequences {
+                    return;
+                }
+                idle.push(CachedSequence {
                     state,
                     history: if valid {
                         std::mem::take(&mut self.history)
@@ -301,15 +340,25 @@ struct Server {
     threads: Option<usize>,
     administration: Mutex<()>,
     scanning: Mutex<()>,
+    hub: hub::Hub,
+    tuning: tuning::Tuning,
+    load_progress: Mutex<LoadProgress>,
     startup_error: RwLock<Option<String>>,
     desired_model: RwLock<Option<String>>,
     loaded: RwLock<Option<Arc<ServedModel>>>,
+    router: Option<Arc<router::Router>>,
     catalogue: RwLock<BTreeMap<String, PathBuf>>,
     admission: Arc<Admission>,
-    pool: rayon::ThreadPool,
+    pool: RwLock<Arc<rayon::ThreadPool>>,
     connections: AtomicUsize,
     ids: AtomicU64,
     insight: insight::LiveTelemetry,
+}
+
+fn worker_pool(threads: Option<usize>) -> Result<Arc<rayon::ThreadPool>> {
+    let mut builder = rayon::ThreadPoolBuilder::new();
+    if let Some(threads) = threads { builder = builder.num_threads(threads); }
+    Ok(Arc::new(builder.build()?))
 }
 
 pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
@@ -319,6 +368,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
     );
     if let Some(n) = threads {
         ensure!((1..=1024).contains(&n), "invalid CPU worker count");
+    }
     ensure!(
         (1..=4096).contains(&args.prefill_chunk_tokens),
         "prefill_chunk_tokens must be in 1..=4096"
@@ -327,13 +377,25 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         args.max_queued_prompt_tokens <= 16_777_216,
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
+    let mut progress = LoadProgress::default();
+    progress.begin();
+    let (profile, mut catalogue, loaded, startup_error, desired_model) = control::startup(&mut args)?;
+    let router = args.router_config.as_ref().map(|path| {
+        router::Router::from_file(path, profile.directory.as_deref()
+            .context("router mode requires a model directory")?, &profile.settings.args(&args)?)
+    }).transpose()?;
+    if let Some(router) = &router {
+        catalogue = router.catalogue();
     }
-    let (profile, catalogue, loaded, startup_error, desired_model) = control::startup(&mut args)?;
-    let pool = if let Some(n) = threads {
-        rayon::ThreadPoolBuilder::new().num_threads(n).build()?
-    } else {
-        rayon::ThreadPoolBuilder::new().build()?
-    };
+    let pending_restore = desired_model.clone().filter(|_| startup_error.is_none());
+    if let Some(error) = &startup_error {
+        progress.finish("failed", error.clone());
+    } else if loaded.is_some() {
+        progress.finish("ready", "Model ready");
+    } else if pending_restore.is_none() {
+        progress = LoadProgress::default();
+    }
+    let pool = worker_pool(profile.settings.threads.or(threads))?;
     let listener = TcpListener::bind((args.host, args.port))?;
     // Record the actual port, including an OS-assigned port requested with --port 0.
     args.port = listener.local_addr()?.port();
@@ -352,7 +414,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         loaded
             .as_ref()
             .map(|m| m.id.as_str())
-            .unwrap_or("none; configure in the browser"),
+            .unwrap_or(if router.is_some() { "on-demand registry" } else { "none; configure in the browser" }),
         profile.settings.parallel,
         profile.settings.max_queued
     );
@@ -374,15 +436,22 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         threads,
         administration: Mutex::new(()),
         scanning: Mutex::new(()),
+        hub: hub::Hub::default(),
+        tuning: tuning::Tuning::new(),
+        load_progress: Mutex::new(progress),
         startup_error: RwLock::new(startup_error),
         desired_model: RwLock::new(desired_model),
         loaded: RwLock::new(loaded),
+        router,
         catalogue: RwLock::new(catalogue),
-        pool,
+        pool: RwLock::new(pool),
         connections: AtomicUsize::new(0),
         ids: AtomicU64::new(1),
         insight: insight::LiveTelemetry::new(),
     });
+    if let Some(id) = pending_restore {
+        control::restore_in_background(&state, id)?;
+    }
     // Monitor memory even when no browser or inference client is connected.
     // The controller owns no model; each sample looks up the current one.
     let weak = Arc::downgrade(&state);
@@ -391,6 +460,10 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(server) = weak.upgrade() else { break };
+            if let Some(router) = &server.router {
+                router.reap_idle();
+                continue;
+            }
             let loaded = match server.loaded.read() {
                 Ok(loaded) => loaded,
                 Err(_) => break,
@@ -402,15 +475,19 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
             let source = &model.model.source;
             let Ok(stats) = source.expert_cache_stats() else { continue };
             let Ok(available) = crate::memory::available_memory() else { continue };
-            let initial_ceiling = model.model.report()["host_memory_plan"]
+            let report = model.model.report();
+            let initial_ceiling = report["host_memory_plan"]
                 ["expert_cache_capacity_bytes"].as_u64().unwrap_or(0);
-            let margin = model.model.report()["host_memory_plan"]
+            let future_context = report["future_ram_reserve_bytes"].as_u64().unwrap_or(0);
+            let margin = report["host_memory_plan"]
                 ["os_margin_bytes"].as_u64().unwrap_or(0)
                 .max(512 * 1024 * 1024);
             // MemAvailable already includes current cached payload effects.
-            // Add that payload back before subtracting the reserve.
+            // Add that payload back before subtracting the OS margin and
+            // RAM context capacity promised to future sequence growth.
             let sustainable = available.saturating_add(stats.resident_bytes as u64)
                 .saturating_sub(margin)
+                .saturating_sub(future_context)
                 .min(initial_ceiling);
             let current = stats.capacity_bytes as u64;
             let target = if sustainable < current {
@@ -661,12 +738,15 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
             &error_value("Content-Type must be application/json"),
         );
     }
+    if handle_router_control(server, stream, &request)? {
+        return Ok(());
+    }
     if control::handle_control(server, stream, &request)? {
         return Ok(());
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
-            let ready = server.loaded.read().unwrap().is_some();
+            let ready = server.router.is_some() || server.loaded.read().unwrap().is_some();
             json_response(
                 stream,
                 if ready { 200 } else { 503 },
@@ -675,17 +755,30 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
         }
         ("GET", "/api/insight/live") => json_response(stream, 200, &insight::live(server)),
         ("GET", "/v1/models") => {
+            if let Some(router) = &server.router {
+                return json_response(stream, 200, &json!({"object":"list","data":router.models()}));
+            }
             let active = server.loaded.read().unwrap().as_ref().map(|m| m.id.clone());
             let data=server.catalogue.read().unwrap().keys().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"local","loaded":active.as_ref()==Some(id)})).collect::<Vec<_>>();
             json_response(stream, 200, &json!({"object":"list","data":data}))
         }
         ("GET", "/v1/status") => {
             let admission = server.admission.snapshot();
+            let progress = server.load_progress.lock().unwrap().snapshot();
             let m = server.loaded.read().unwrap();
             json_response(
                 stream,
                 200,
-                &json!({"model":m.as_ref().map(|m|&m.id),"runtime":m.as_ref().map(|m|m.model.report()),"admission":admission,"idle_sequences":m.as_ref().map(|m|m.idle.lock().unwrap().len()).unwrap_or(0),"prefill_chunk_tokens":server.args.prefill_chunk_tokens,"connections":server.connections.load(Ordering::Relaxed)}),
+                &json!({
+                    "load_progress": progress,
+                    "model": m.as_ref().map(|m| &m.id),
+                    "runtime": m.as_ref().map(|m| m.model.report()),
+                    "admission": admission,
+                    "idle_sequences": m.as_ref().map(|m| m.idle.lock().unwrap().len()).unwrap_or(0),
+                    "prefill_chunk_tokens": server.args.prefill_chunk_tokens,
+                    "connections": server.connections.load(Ordering::Relaxed),
+                    "router": server.router.as_ref().map(|r| r.snapshot()),
+                }),
             )
         }
         ("POST", "/v1/chat/completions") | ("POST", "/api/context") => {
@@ -705,7 +798,23 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
-            let loaded = {
+            let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
+            // Validate the strict protocol before an invalid request can cause a
+            // cold load. Model-specific defaults/limits are checked again below.
+            if server.router.is_some() {
+                if let Err(error) = ChatRequest::parse(&raw, 1_048_576) {
+                    return json_response(stream, 400, &error_value(&error.to_string()));
+                }
+            }
+            let mut routed = if let Some(router) = &server.router {
+                match router.acquire(raw["model"].as_str().unwrap_or(""), stream, deadline, request.body.len()) {
+                    Ok(lease) => Some(lease),
+                    Err(error) => return router_error(stream, error),
+                }
+            } else { None };
+            let loaded = if let Some(lease) = &routed {
+                Arc::clone(&lease.model)
+            } else {
                 // Configuration commits hold the admission barrier. Snapshot the
                 // model under that barrier so preparation never observes a partly
                 // installed model/configuration pair. The Arc then prevents a swap.
@@ -734,7 +843,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(r) => r,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
-            if parsed.model != loaded.id {
+            if routed.is_none() && parsed.model != loaded.id {
                 return json_response(
                     stream,
                     400,
@@ -742,6 +851,11 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                         "requested model is not loaded; select an exact catalogue ID with POST /api/models/load",
                     ),
                 );
+            }
+            // Aliases resolve to one concrete instance for the whole response.
+            parsed.model = loaded.id.clone();
+            if let Some(lease) = &mut routed {
+                lease.route["execution_backend"] = json!(loaded.model.backend());
             }
             let text = match loaded.template.render(&parsed) {
                 Ok(t) => t,
@@ -779,11 +893,17 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 return json_response(
                     stream,
                     200,
-                    &json!({"model":loaded.id,"prompt_tokens":prompt.len(),"reserved_output_tokens":parsed.max_tokens,"context":loaded.model.context(),"remaining_tokens":loaded.model.context()-prompt.len()-parsed.max_tokens}),
+                    &json!({"model":loaded.id,"prompt_tokens":prompt.len(),"reserved_output_tokens":parsed.max_tokens,"context":loaded.model.context(),"remaining_tokens":loaded.model.context()-prompt.len()-parsed.max_tokens,"routing":routed.as_ref().map(|r| &r.route)}),
                 );
             }
             // Preparation happens before admission and before any SSE headers.
-            let _permit = match server.admission.acquire(stream, prompt.len()) {
+            let queue_started = Instant::now();
+            let admission = if routed.is_some() {
+                server.admission.acquire_until(stream, prompt.len(), deadline)
+            } else {
+                server.admission.acquire(stream, prompt.len())
+            };
+            let _permit = match admission {
                 Ok(p) => p,
                 Err((code, message)) => {
                     return if code == 499 {
@@ -793,12 +913,15 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     };
                 }
             };
-            if server
+            if let Some(lease) = &mut routed {
+                lease.route["generation_queue_seconds"] = json!(queue_started.elapsed().as_secs_f64());
+            }
+            if routed.is_none() && server
                 .loaded
                 .read()
                 .unwrap()
                 .as_ref()
-                .is_none_or(|m| m.id != loaded.id)
+                .is_none_or(|m| !Arc::ptr_eq(m, &loaded))
             {
                 return json_response(
                     stream,
@@ -816,12 +939,57 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     );
                 }
             };
-            server
-                .pool
-                .install(|| generate(server, stream, &loaded, lease, &parsed, &prompt))
+            let pool = Arc::clone(&server.pool.read().unwrap());
+            pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
+                routed.as_ref().map(|r| &r.route)))
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
+}
+
+fn router_error(stream: &mut TcpStream, error: router::RouterError) -> Result<()> {
+    if error.status == 499 { Ok(()) }
+    else { json_response(stream, error.status, &error_value(&error.message)) }
+}
+
+/// Router configuration is immutable for a service lifetime. Administrative
+/// model operations affect residency only; they cannot retarget live requests.
+fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: &Request) -> Result<bool> {
+    let Some(router) = &server.router else { return Ok(false) };
+    let path = request.path.as_str();
+    if request.method == "GET" && path == "/api/router/status" {
+        json_response(stream, 200, &router.snapshot())?;
+        return Ok(true);
+    }
+    if request.method != "POST" { return Ok(false); }
+    if matches!(path, "/api/config") || path.starts_with("/api/tuning/") || path.starts_with("/api/hub/") {
+        json_response(stream, 409, &error_value("router configuration is fixed for this service; edit the router file and restart to change models or runtime settings"))?;
+        return Ok(true);
+    }
+    if !matches!(path, "/api/router/preload" | "/api/router/unload" | "/api/models/load" | "/api/models/unload") {
+        return Ok(false);
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ModelOperation { model: String }
+    let operation: ModelOperation = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(error) => {
+            json_response(stream, 400, &error_value(&error.to_string()))?;
+            return Ok(true);
+        }
+    };
+    let result = if matches!(path, "/api/router/unload" | "/api/models/unload") {
+        router.unload(&operation.model)
+    } else {
+        let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
+        router.preload(&operation.model, stream, deadline)
+    };
+    match result {
+        Ok(value) => json_response(stream, 200, &value)?,
+        Err(error) => router_error(stream, error)?,
+    }
+    Ok(true)
 }
 
 fn sse(stream: &mut TcpStream, value: &Value) -> Result<()> {
@@ -840,6 +1008,7 @@ fn generate(
     mut lease: SequenceLease,
     request: &ChatRequest,
     prompt: &[u32],
+    routing: Option<&Value>,
 ) -> Result<()> {
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
@@ -867,23 +1036,22 @@ fn generate(
             }
         }
     }
-    let prefill_seconds = start.elapsed().as_secs_f64();
-    insight_trace.prefill_finished(start.elapsed());
+    let prefill = start.elapsed();
+    insight_trace.prefill_finished(prefill);
     if request.stream {
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
         )?;
-        sse(
-            stream,
-            &chunk(
+        let mut first = chunk(
                 &id,
                 created,
                 &loaded.id,
                 json!({"role":"assistant","content":""}),
                 None,
-            ),
-        )?;
+            );
+        if let Some(route) = routing { first["routing"] = route.clone(); }
+        sse(stream, &first)?;
     }
     let mut sampler = Sampler::new(request.seed, prompt);
     let mut tokens = Vec::with_capacity(request.max_tokens);
@@ -978,6 +1146,8 @@ fn generate(
         }
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
+    let decode_seconds = start.elapsed().as_secs_f64();
+    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,"decode_seconds":decode_seconds});
     if disconnected(stream) {
         return Ok(());
     }
@@ -995,7 +1165,7 @@ fn generate(
     if message.get("tool_calls").is_some() {
         finish = "tool_calls";
     }
-    insight_trace.complete(tokens.len(), start.elapsed().as_secs_f64());
+    insight_trace.complete(tokens.len(), decode_seconds);
     let usage = json!({"prompt_tokens":prompt.len(),"completion_tokens":tokens.len(),"total_tokens":prompt.len()+tokens.len(),"prompt_tokens_details":{"cached_tokens":cached_prompt_tokens}});
     if request.stream {
         if let Some(reasoning) = message.get("reasoning_content") {
@@ -1044,18 +1214,16 @@ fn generate(
         if request.include_usage {
             sse(
                 stream,
-                &json!({"id":id,"object":"chat.completion.chunk","created":created,"model":loaded.id,"choices":[],"usage":usage}),
+                &json!({"id":id,"object":"chat.completion.chunk","created":created,"model":loaded.id,"choices":[],"usage":usage,"timings":timings}),
             )?;
         }
         write!(stream, "data: [DONE]\n\n")?;
         stream.flush()?;
         Ok(())
     } else {
-        json_response(
-            stream,
-            200,
-            &json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":{"prefill_seconds":prefill_seconds,"cached_prompt_tokens":cached_prompt_tokens,"decode_seconds":start.elapsed().as_secs_f64()}}),
-        )
+        let mut response = json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings});
+        if let Some(route) = routing { response["routing"] = route.clone(); }
+        json_response(stream, 200, &response)
     }
 }
 
@@ -1152,6 +1320,21 @@ mod tests {
         assert_eq!(gate.acquire(&socket, 5).err().unwrap().0, 429);
         assert_eq!(gate.snapshot()["queued_prompt_tokens"], 0);
         drop(permit);
+    }
+
+    #[test]
+    fn expired_routing_deadline_is_not_restarted_at_generation_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let gate = Admission::new(1, 4, Duration::from_secs(60), 1024);
+        // A model became ready after the shared waiting deadline. Even an idle
+        // generation slot must not grant a fresh sixty-second waiting budget.
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert_eq!(gate.acquire_until(&socket, 3, expired).err().unwrap().0, 504);
+        assert_eq!(gate.snapshot()["active"], 0);
+        assert_eq!(gate.snapshot()["queued"], 0);
+        assert_eq!(gate.snapshot()["queued_prompt_tokens"], 0);
     }
 
     #[test]
