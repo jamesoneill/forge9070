@@ -9,6 +9,7 @@
     polling: false, insightLoading: false, lastError: '', hardware: [], pendingDevice: null,
   };
   const chat = createNextoraChat(state, api, requireKey);
+  const router = createNextoraRouter(state, api, refreshStatus, () => chat.update());
   const library = createNextoraLibrary(state, api, async (job, load) => {
     state.selection = { id: job.model, root: job.directory, trainingContext: job.context_length, architecture: job.architecture };
     $('model-directory').value = job.directory;
@@ -242,6 +243,10 @@
     }
     backendHelp();
     tuning.update();
+    if (state.config?.router_enabled) {
+      $('runtime-fields').disabled = true;
+      for (const id of ['apply-settings', 'reset-settings', 'unload-model', 'export-settings', 'tuning-prepare', 'tuning-start', 'tuning-use']) $(id).disabled = true;
+    }
   }
 
   function renderSelection() {
@@ -542,7 +547,7 @@
       item.append(heading, evidence, action, purchase);
       rec.append(item);
     }
-    $('insight-status').textContent = 'Local only · ' + (result.backend || 'No active model') + ' · live snapshot';
+    $('insight-status').textContent = 'Local only · ' + (result.router ? 'Model router' : result.backend || 'No active model') + ' · live snapshot';
   }
   async function refreshInsight() {
     if (!state.connected || state.insightLoading || document.hidden) return;
@@ -556,6 +561,7 @@
 
   function renderStatus(status) {
     state.status = status;
+    router.render(status.router);
     library.loadProgress(status.load_progress);
     const admission = status.admission || {};
     const runtime = status.runtime;
@@ -615,6 +621,15 @@
       if (memory.gpu_expert_pack_bytes_avoided > 0) addRuntimeRow('Cumulative expert-copy bytes skipped', bytes(memory.gpu_expert_pack_bytes_avoided));
       $('runtime-json').textContent = JSON.stringify(runtime, null, 2);
     } else $('runtime-json').textContent = '';
+    if (status.router) {
+      setServiceState('ready', 'Router ready');
+      $('loaded-model-name').textContent = `${status.router.resident_models || 0} resident models`;
+      $('loaded-model-detail').textContent = `${status.router.models?.length || 0} registered · loads on demand`;
+      $('execution-name').textContent = 'Model router';
+      $('execution-detail').textContent = 'Shared memory reservations · per-model request state';
+      $('client-model').value = state.routerTarget || status.router.default_model || 'Choose a registered model or task alias';
+      $('copy-model-id').disabled = !state.routerTarget;
+    }
     $('last-updated').textContent = `Status updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
     updateControls();
   }

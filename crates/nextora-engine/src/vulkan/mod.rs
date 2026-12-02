@@ -8,6 +8,7 @@ mod context;
 pub(crate) mod dspark;
 mod facade;
 mod hybrid;
+pub(crate) mod managed;
 mod qwen38;
 mod resident;
 

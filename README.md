@@ -77,6 +77,21 @@ for changes since the recording.
 
 ## Quick start
 
+### Serve several small models on demand
+
+The native router keeps a registered collection of dense Qwen3 models available
+through one API. Exact model IDs and configured task aliases load models lazily;
+idle models are evicted under shared RAM reservations and a shared Vulkan
+allocation budget. The console shows residency and provides preload/unload
+controls. CPU and standard F32 Vulkan context execution are supported initially.
+
+```bash
+nextora serve --models-dir ./models --router-config ./router.json --backend auto --open-ui
+```
+
+See the [model router guide](docs/MODEL-ROUTER.md) for the configuration format,
+request examples, memory policy, supported scope and validation commands.
+
 ### Windows: recommended first run
 
 The simplest way to start the local configuration UI on Windows is to run

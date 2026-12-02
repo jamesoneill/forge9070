@@ -102,6 +102,7 @@ pub fn capabilities() -> serde_json::Value {
         "startup_without_model": true,
         "settings_persistence": "explicit_json_file",
         "model_discovery": "bounded_read_only_complete_gguf_scan",
+        "model_router": {"enabled_by":"serve --router-config FILE","architectures":["qwen3"],"backends":["cpu","vulkan"],"selection":["exact_id","configured_alias"],"lazy_loading":true,"shared_device_budget":true,"learned_routing":false,"configuration":"immutable_per_service_process"},
         "http_architecture_policy": "validated_native_architectures",
         "model_setup": {"separate_native_worker":true,"phases":["verify","fit_memory","benchmark","save_profile","explicit_use","warmup"],"default_goal":"maximum_memory_fit","full_window_speed_verified":false},
         "experimental_direct_experts": direct_experts,
