@@ -34,7 +34,7 @@ function createNextoraChat(state, api, requireKey) {
   const log = el('chat-log'), prompt = el('chat-prompt'), limit = el('chat-limit');
   const status = el('chat-status'), preview = el('chat-context');
   const history = [];
-  let controller = null, readingFiles = false, checking = false, model = null;
+  let controller = null, readingFiles = false, checking = false, model = null, resolvedModel = null;
   let outputCap = 0, draftVersion = 0, benchmark = null;
 
   function invalidatePreview() {
@@ -43,16 +43,22 @@ function createNextoraChat(state, api, requireKey) {
   }
 
   function update() {
-    const current = state.status?.model || (state.tuningActive ? state.config?.model : null) || null;
+    const current = state.config?.router_enabled ? state.routerTarget || null
+      : state.status?.model || (state.tuningActive ? state.config?.model : null) || null;
     if (current !== model) {
       model = current;
+      resolvedModel = null;
       history.length = 0;
       log.replaceChildren();
       controller?.abort();
       benchmark?.abort();
       invalidatePreview();
     }
-    const maximum = state.config?.settings?.max_tokens || 128;
+    const routedModels = state.status?.router?.models || [];
+    const targets = resolvedModel ? [resolvedModel] : routedModels.some(item => item.id === model) ? [model] : state.status?.router?.aliases?.[model] ||
+      (model === 'auto' && state.status?.router?.default_model ? [state.status.router.default_model] : [model]);
+    const caps = routedModels.filter(item => targets.includes(item.id)).map(item => item.max_tokens).filter(Number.isFinite);
+    const maximum = caps.length ? Math.min(...caps) : state.config?.settings?.max_tokens || 128;
     if (outputCap !== maximum) {
       outputCap = maximum;
       limit.max = String(maximum);
@@ -61,7 +67,9 @@ function createNextoraChat(state, api, requireKey) {
     }
     const available = !!model && state.connected && !state.applying && !state.tuningActive && !state.status?.admission?.model_changing;
     el('chat-model').textContent = model ? model.split(/[\\/]/).pop() : 'Load a model to chat';
+    if (resolvedModel && resolvedModel !== model) el('chat-model').textContent += ' → ' + resolvedModel;
     const busy = !!controller || !!benchmark || readingFiles || checking;
+    el('chat-router-target').disabled = busy || !state.connected;
     el('speed-run').disabled = !available || busy;
     el('speed-stop').hidden = !benchmark;
     el('chat-send').disabled = !available || busy || !prompt.value.trim();
@@ -76,7 +84,7 @@ function createNextoraChat(state, api, requireKey) {
   function requestBody() {
     const draft = prompt.value.trim();
     if (!model || !draft || !limit.reportValidity()) return null;
-    return { model, messages: [...history, { role: 'user', content: draft }], max_tokens: Number(limit.value) };
+    return { model: resolvedModel || model, messages: [...history, { role: 'user', content: draft }], max_tokens: Number(limit.value) };
   }
 
   function addMessage(label, text) {
@@ -142,6 +150,7 @@ function createNextoraChat(state, api, requireKey) {
       }
       if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new Error('The service did not return a chat stream.');
       await readNextoraChatStream(response.body, chunk => {
+        if (state.config?.router_enabled && chunk.model) resolvedModel = chunk.model;
         const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 45;
         const choice = chunk.choices?.[0];
         if (choice?.delta?.reasoning_content) {
@@ -173,7 +182,7 @@ function createNextoraChat(state, api, requireKey) {
     } catch (err) {
       active.abort();
       const message = err.name === 'AbortError' ? 'Stopped.' : (err.message || 'Chat failed.');
-      if (body.model === model) {
+      if (body.model === model || body.model === resolvedModel) {
         if (answer || thought) {
           const note = document.createElement('small');
           note.className = 'chat-measurements';
@@ -200,22 +209,30 @@ function createNextoraChat(state, api, requireKey) {
     benchmark = new AbortController();
     update();
     const settings = state.config.settings;
-    const body = { model, messages: [{role: 'user', content: 'Write a Python function that returns the squares of the first twenty integers. /no_think'}], temperature: 0, max_tokens: Math.min(settings.max_tokens,128) };
+    const body = { model: resolvedModel || model, messages: [{role: 'user', content: 'Write a Python function that returns the squares of the first twenty integers. /no_think'}], temperature: 0, max_tokens: Math.min(outputCap,128) };
     const headers = {'Content-Type':'application/json'};
     if (state.apiKey) headers.Authorization = 'Bearer ' + state.apiKey;
-    let tokens = 0, seconds = 0;
+    let tokens = 0, seconds = 0, measuredBackend = state.status?.runtime?.execution?.backend;
     try {
       for (let i = 0; i < 3; i++) {
         el('speed-status').textContent = i ? `Measuring reply ${i} of 2…` : 'Warming up…';
         const response = await fetch('/v1/chat/completions', {method:'POST', headers, signal:benchmark.signal, body:JSON.stringify(body), redirect:'error'});
         const result = await response.json();
         if (!response.ok) throw new Error(result.error?.message || `Request failed (${response.status})`);
+        if (!i) {
+          body.model = result.model;
+          measuredBackend = result.routing?.execution_backend || measuredBackend;
+        } else if (result.model !== body.model) throw new Error('The model changed during the speed test.');
         if (i) { tokens += result.usage.completion_tokens; seconds += result.timings.decode_seconds; }
       }
       if (!(tokens > 0 && seconds > 0)) throw new Error('No generated tokens were available to measure.');
       const row = document.createElement('li');
       const label = document.createElement('strong'); label.textContent = `${(tokens / seconds).toFixed(2)} tok/s`;
-      row.append(label, document.createTextNode(` · ${body.model.split('/').pop()} · ${state.status.runtime.execution.backend} · ${settings.ctx.toLocaleString()} context · ${settings.parallel} slot(s) · ${settings.vram_mib || 'auto'} GPU MiB · ${tokens} generated tokens in ${seconds.toFixed(2)} s`));
+      const routed = state.status?.router?.models?.find(item => item.id === body.model);
+      const context = routed?.ctx || settings.ctx;
+      const slots = routed?.parallel || settings.parallel;
+      const memory = state.config?.router_enabled ? 'shared router budget' : `${settings.vram_mib || 'auto'} GPU MiB`;
+      row.append(label, document.createTextNode(` · ${body.model.split('/').pop()} · ${measuredBackend || 'native'} · ${context.toLocaleString()} context · ${slots} slot(s) · ${memory} · ${tokens} generated tokens in ${seconds.toFixed(2)} s`));
       el('speed-results').prepend(row);
       el('speed-status').textContent = 'Test complete. Change a setting and run again to compare.';
     } catch (error) { el('speed-status').textContent = error.name === 'AbortError' ? 'Test stopped.' : error.message; }
@@ -224,6 +241,7 @@ function createNextoraChat(state, api, requireKey) {
   el('chat-form').addEventListener('submit', send);
   el('chat-stop').addEventListener('click', () => controller?.abort());
   el('chat-clear').addEventListener('click', () => {
+    resolvedModel = null;
     history.length = 0;
     log.replaceChildren();
     invalidatePreview();
@@ -239,6 +257,7 @@ function createNextoraChat(state, api, requireKey) {
     preview.textContent = 'Counting tokens…';
     try {
       const count = await api('/api/context', { body, timeout: 60000 });
+      if (version === draftVersion && state.config?.router_enabled) resolvedModel = count.model;
       if (version === draftVersion) preview.textContent = count.prompt_tokens.toLocaleString() + ' prompt + ' +
         count.reserved_output_tokens.toLocaleString() + ' output reserved · ' +
         count.remaining_tokens.toLocaleString() + ' of ' + count.context.toLocaleString() + ' tokens remaining';

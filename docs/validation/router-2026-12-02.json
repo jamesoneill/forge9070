@@ -1,0 +1,350 @@
+{
+  "schema": "nextora.validation.model-router-completion.v1",
+  "date_utc": "2026-12-02",
+  "recorded_at_utc": "2026-12-02T00:57:37.875849+00:00",
+  "status": "local_native_passed_browser_verified_in_hosted_ci",
+  "production_code_commit": "434e7e0361ebb502eb5483a506280e6532133843",
+  "follow_up_scope": "Only validation tests, screenshot retention and evidence changed after the production commit.",
+  "platform": "Linux x86_64",
+  "python": "3.12.14",
+  "compiled": {
+    "schema": "nextora.validation.managed-runtime.v1",
+    "status": "passed",
+    "recorded_at_utc": "2026-12-02T00:50:11.374117+00:00",
+    "production_base_commit": "434e7e0361ebb502eb5483a506280e6532133843",
+    "source_scope": "Production runtime is unchanged from the base commit; the test file contains the peak/live assertion correction documented below. CI and HTTP-validator edits are outside the compiled production sources.",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "build_environment": {
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_BUILD_JOBS": "1",
+      "profiles": "repository defaults; no opt-level/debug overrides"
+    },
+    "units": {
+      "command": "cargo test --locked -p nextora-engine --all-features --lib --bins",
+      "passed": 256,
+      "failed": 0,
+      "ignored": 53,
+      "execution_seconds": 0.45,
+      "bin_tests": 0,
+      "initial_build_seconds": 198,
+      "test_only_rebuild_seconds": 104,
+      "final_log": "artifacts/router-final-allfeatures-units-corrected.log",
+      "warnings": 0
+    },
+    "release": {
+      "command": "cargo build --release --locked --all-features -p nextora-engine -p nextora-cli",
+      "build_seconds": 144,
+      "warnings": 0,
+      "status": "passed",
+      "log": "artifacts/router-final-release-build.log"
+    },
+    "managed_gpu": {
+      "command": "target/debug/build/nextora-engine/db74e5d6d58b42e1/out/nextora_engine-db74e5d6d58b42e1 managed_vulkan --ignored --test-threads=1",
+      "environment": {
+        "VK_ICD_FILENAMES": "<vulkan-runtime>/usr/share/vulkan/icd.d/lvp_icd.json",
+        "LD_LIBRARY_PATH": "<vulkan-runtime>/usr/lib/x86_64-linux-gnu",
+        "NEXTORA_VULKAN_TEST": "1",
+        "LP_NUM_THREADS": "2"
+      },
+      "driver_package": "mesa-vulkan-drivers 25.0.7-2+deb13u1",
+      "passed": 1,
+      "failed": 0,
+      "execution_seconds": 2.86,
+      "log": "artifacts/router-final-managed-vulkan-corrected.log",
+      "checks": [
+        "Two simultaneously resident models share one logical device and hard allocation cap.",
+        "Four promised request slots allocate safely; excess slots and a third model are rejected.",
+        "Concurrent two-model outputs are bitwise equal and match CPU logits within abs3e-4+rel3e-4.",
+        "Foreign-model sequences are rejected without advancing position.",
+        "Software Vulkan device-local reserves are also included in planned host allowances.",
+        "Live GPU bytes stay within queried buffer requirements before the separate overhead allowance; live host buffer bytes equal the expected retained buffers.",
+        "Reservations outlive dropped model handles while sequence state remains; all owned GPU and host buffers return to zero after final release."
+      ]
+    },
+    "corrected_test_expectation": {
+      "initial_status": "failed",
+      "initial_log": "artifacts/router-final-managed-vulkan.log",
+      "initial_execution_seconds": 37.69,
+      "observed_live_gpu_bytes": 260496,
+      "planned_buffer_peak_bytes_before_margin": 261040,
+      "difference_bytes": 544,
+      "explanation": "The conservative plan includes temporary dense constructor router, probability and expert-output buffers; those are freed after graph construction. Live bytes may therefore be lower than the reserved construction peak.",
+      "change": "The test now requires live GPU bytes <= the summed VkBuffer memory requirements before the separate 16 MiB overhead allowance per model. Exact retained host-buffer accounting and strict model/slot caps remain checked.",
+      "production_code_changed": false,
+      "verification": "Full all-feature lib/bin suite and direct managed Vulkan gate rerun and passed; release executable hashes unchanged."
+    },
+    "production_source_sha256": {
+      "crates/nextora-engine/src/runtime.rs": "0348d0e25e98272240f859fab87eba6db1b80f99f92bf74eab42f8c44ee3cf99",
+      "crates/nextora-engine/src/runtime_managed.rs": "2a09bdc8c2efc947ba93cf97665e4e9344713fe8fd23d3ccefe615e5b2b21cbb",
+      "crates/nextora-engine/src/memory.rs": "ae7bd4ff57350186397578dafbe0baa37cd119accb95ae6ee44c39e8185df19c",
+      "crates/nextora-engine/src/vulkan/context.rs": "f9b6aec6a901444d8582b57095e79eda114df3e0d8cd44424d1d79e7318e8fd9",
+      "crates/nextora-engine/src/vulkan/resident.rs": "20853fc3e764e10a0a992bfb0454d09e36bf37742f57ef170c7f38019199206b",
+      "crates/nextora-engine/src/vulkan/facade.rs": "b6c764c8de2aa0abc2bf3327ec904a99f67d89265873d81b2f15431ecfb8f055",
+      "crates/nextora-engine/src/vulkan/mod.rs": "41008afb3a2aae3199cdb782282ac74bd06d64dea65d46c2aaf062fe86bc9ccd",
+      "crates/nextora-engine/src/vulkan/managed.rs": "10aaac03246ec7015459e840b0269092e0607a3b7c209a5c7ccfa86552ca9835"
+    },
+    "test_source_sha256": {
+      "crates/nextora-engine/src/runtime_managed_tests.rs": "c6b7c35fadb55f1ea0fe6a5d8fcac67b43da37587e7f4556d497a83e61e8e34e"
+    },
+    "logs": {
+      "artifacts/router-final-allfeatures-units.log": {
+        "sha256": "2fa2450f2dd0a372da25f6ebf44076c556494b35b01884e88bec1a57be88a1dd",
+        "bytes": 35161
+      },
+      "artifacts/router-final-allfeatures-units-corrected.log": {
+        "sha256": "dcf8f1875a42edacc2527bae6fe68573e58c076a1b95ffa676fb01c0ddcdb236",
+        "bytes": 32323
+      },
+      "artifacts/router-final-release-build.log": {
+        "sha256": "ce0efc1ebacb8d7774ec49f649aef292cbc90ffd3eb0eff95034c7716a70cb7f",
+        "bytes": 236
+      },
+      "artifacts/router-final-managed-test-build.log": {
+        "sha256": "c3e993a635108e41c3b3aa1dd6e0ca7f485889e73438a09006137d1ca437de0d",
+        "bytes": 294
+      },
+      "artifacts/router-final-managed-vulkan.log": {
+        "sha256": "020fc6c79179f038c3bab6ec9c90d0abeed1fb2a7556dde9e215a16366b42579",
+        "bytes": 769
+      },
+      "artifacts/router-final-managed-vulkan-corrected.log": {
+        "sha256": "1bf84baef451975807997a45f4b9959bb92caed84977d12ded14820b23b2a113",
+        "bytes": 217
+      }
+    },
+    "binaries": {
+      "target/release/nextora": {
+        "sha256": "00fbefcf91604100b96e90fabbd1f7ad096cd210b7d1b04c504e762152b079ec",
+        "bytes": 11712136
+      },
+      "target/release/nextora-cli": {
+        "sha256": "00acf98be1f6dbd8dbe77c4ef304f46369bb257cb85a93741bb61cb402b236c1",
+        "bytes": 11712320
+      },
+      "target/debug/build/nextora-engine/db74e5d6d58b42e1/out/nextora_engine-db74e5d6d58b42e1": {
+        "sha256": "5856cb7073eccb1146c0020c5e8c0512380933e793a27ff7ce2dcda1c16c8e45",
+        "bytes": 179480536
+      }
+    },
+    "scope": {
+      "managed_architecture": "dense qwen3 only",
+      "managed_backends": [
+        "cpu",
+        "vulkan"
+      ],
+      "managed_gpu_policy": "standard arithmetic, F32 GPU KV, ordinary generation",
+      "host_measurement": "conservative planned allowance; not measured process RSS",
+      "physical_gpu_performance_verified": false,
+      "pretrained_model_quality_verified": false,
+      "timings_are_validation_runtime_not_hardware_benchmarks": true,
+      "http_and_browser_validation": "handed to router_validation using these exact release binaries"
+    },
+    "platform": "Linux x86_64 (Debian13)"
+  },
+  "local_commands": {
+    "working_directory": "<workspace>/nextora",
+    "binary_sha256": {
+      "target/release/nextora": "00fbefcf91604100b96e90fabbd1f7ad096cd210b7d1b04c504e762152b079ec",
+      "target/release/nextora-cli": "00acf98be1f6dbd8dbe77c4ef304f46369bb257cb85a93741bb61cb402b236c1"
+    },
+    "runs": [
+      {
+        "name": "router_cpu",
+        "command": "python3 scripts/validate-native-router.py --binary target/release/nextora --backend cpu --output artifacts/native-router-cpu-final.json > artifacts/router-final-cpu.log 2>&1",
+        "report": "artifacts/native-router-cpu-final.json",
+        "status": "passed",
+        "checks_passed": 25,
+        "elapsed_seconds": 10.376120821994846
+      },
+      {
+        "name": "router_vulkan",
+        "command": "VK_ICD_FILENAMES=<vulkan-runtime>/usr/share/vulkan/icd.d/lvp_icd.json LD_LIBRARY_PATH=<vulkan-runtime>/usr/lib/x86_64-linux-gnu LP_NUM_THREADS=2 python3 scripts/validate-native-router.py --binary target/release/nextora --backend vulkan --output artifacts/native-router-vulkan-final.json > artifacts/router-final-vulkan.log 2>&1",
+        "report": "artifacts/native-router-vulkan-final.json",
+        "status": "passed",
+        "checks_passed": 25,
+        "elapsed_seconds": 54.67112418601755
+      },
+      {
+        "name": "router_browser",
+        "command": "python3 scripts/validate-native-router-ui.py --binary target/release/nextora --chromium <browser-runtime>/usr/lib/chromium/chromium --output artifacts/native-router-ui-final.json --screenshots-dir artifacts/native-router-ui > artifacts/router-final-ui.log 2>&1",
+        "report": "artifacts/native-router-ui-final.json",
+        "status": "failed",
+        "checks_passed": 0,
+        "elapsed_seconds": 0.6209390109870583,
+        "classification": "Blocked before page launch: Chromium process-singleton socket EPERM; no UI assertions ran."
+      },
+      {
+        "name": "native_api",
+        "command": "python3 scripts/validate-native-api.py --binary target/release/nextora --output artifacts/native-api-router-regression.json > artifacts/router-api-regression.log 2>&1",
+        "report": "artifacts/native-api-router-regression.json",
+        "status": "passed",
+        "checks_passed": 30,
+        "elapsed_seconds": 1.2775220090115909
+      },
+      {
+        "name": "native_cli",
+        "command": "python3 scripts/validate-nextora.py --binary target/release/nextora --frontend target/release/nextora-cli --output artifacts/native-cli-router-regression.json > artifacts/router-cli-regression.log 2>&1",
+        "report": "artifacts/native-cli-router-regression.json",
+        "status": "passed",
+        "checks_passed": 21
+      }
+    ],
+    "gpu_driver": "software Vulkan llvmpipe, LP_NUM_THREADS=2",
+    "browser_version": "Chromium 156.0.8078.79",
+    "pretrained_model_quality_tested": false,
+    "physical_gpu_performance_tested": false
+  },
+  "router_reports": {
+    "router_cpu": {
+      "status": "passed",
+      "checks_passed": 25,
+      "elapsed_seconds": 10.376120821994846,
+      "report": "router-cpu-2026-12-02.json",
+      "published_report_sha256": "43bbabb230514f465810180bbd6ced8c5bad83c42db641c47134bf6ebf0948f4",
+      "original_report_sha256": "98cd12791863a26519eafbeb04b7afc492826b031a573b2a776262e0eab09ee3"
+    },
+    "router_vulkan": {
+      "status": "passed",
+      "checks_passed": 25,
+      "elapsed_seconds": 54.67112418601755,
+      "report": "router-vulkan-2026-12-02.json",
+      "published_report_sha256": "4c6a1317b6f3d4c851406c0da57f0c993f121bd2dc4d21d1e21522e80b4cdde3",
+      "original_report_sha256": "6f04393007ca8e16d804cfec7d24fbd0bdc77612d8188a830df2ac8c572c7b91"
+    },
+    "router_browser_local": {
+      "status": "failed",
+      "checks_passed": 0,
+      "elapsed_seconds": 0.6209390109870583,
+      "report": "router-ui-2026-12-02.json",
+      "published_report_sha256": "e18e9450ed409aa7bd66fbffd242e93d14e823c39c48aed2b2bd444a82f470d2",
+      "original_report_sha256": "f2d50d82dae07bbf91c92d122bedc82706578d359f7043c8823384cf2e80095e"
+    }
+  },
+  "compatibility": {
+    "api": {
+      "status": "passed",
+      "checks_passed": 30,
+      "checks_skipped": null,
+      "checks": [
+        "Bearer authentication is enforced",
+        "Insight is authenticated and starts with truthful empty evidence",
+        "Catalogue exposes supported complete models and excludes malformed files",
+        "Native model execution returns exact nonstreaming output and usage",
+        "Insight exposes measured completed-request tokens without prompt or model text",
+        "Exact executed prefix is reused; the final sampled but unexecuted token is excluded",
+        "Changed conversation history resets state without reusing unrelated context",
+        "Context preview uses the actual model template and tokenizer",
+        "SSE has stable response identity, exact output and requested usage=False",
+        "SSE has stable response identity, exact output and requested usage=True",
+        "Stop strings are withheld from the response",
+        "Model mismatch, unsupported decoding controls, images and oversize reservations fail before inference",
+        "Actual prompt-plus-output overflow is rejected by preview and generation before admission",
+        "Model mutations require JSON transport",
+        "Failed model replacement restores the previous model and reopens admission",
+        "Idle model switching selects a different independently loaded model",
+        "Generated XML tool call becomes an OpenAI function call with an ID and JSON arguments",
+        "Assistant tool calls and matching tool results survive the next template turn",
+        "SSE function-call delta includes its index, ID and arguments",
+        "Literal reasoning/tool tags in code remain text when no matching protocol is active",
+        "Incremental SSE preserves Unicode and literal code across generated tokens",
+        "A stop crossing generated-token boundaries is withheld without truncating prior Unicode",
+        "Completed and rejected requests leave no admission permits behind",
+        "Capacity 1 removes a disconnected queued request before admission",
+        "Capacity1 executes real independent requests, queues overflow and admits waiting work after cancellation",
+        "Capacity1 cancellation releases active and queued resources",
+        "Capacity 4 removes a disconnected queued request before admission",
+        "Capacity4 executes real independent requests, queues overflow and admits waiting work after cancellation",
+        "Capacity4 cancellation releases active and queued resources",
+        "Waiting request deadline returns504 and removes its queue entry"
+      ],
+      "scope": "Actual HTTP/SSE/model execution, sequence reuse, model switching and1/4active admission with cancellation/timeout; synthetic fixtures only",
+      "elapsed_seconds": 1.2775220090115909,
+      "original_report_sha256": "1e90e2a6d4d7e0cff3891770ee86cca3b97acae058224674b0d7b0f2706d9a78"
+    },
+    "cli": {
+      "status": "passed",
+      "checks_passed": 21,
+      "checks_skipped": 0,
+      "checks": [
+        "Capabilities identify implemented independent backends separately from unverified target-GPU performance",
+        "Independent loader validates the actual committed GGUF and reports inspection without compute",
+        "Model-fit inspects real GGUF geometry, rejects invalid input, and never claims conversion or GPU-fit success",
+        "Model-level source/candidate logit comparison reports exact fixture parity without exporting prompts",
+        "Actual MoE CPU generation produces complete output and distinguishes output tokens from decode steps",
+        "Standard-input Unicode prompts preserve UTF-8 bytes and LF/CRLF line endings",
+        "Backend selection is explicit and never silently falls back to Strata",
+        "Prompt plus requested output must fit the configured context before generation",
+        "Empty prompts and zero output reservations are rejected",
+        "Auto without Vulkan executes CPU inference, reports its reason and uses the CPU host-state reservation",
+        "Hardware doctor remains readable on a host without a Vulkan driver",
+        "Explicit Vulkan and auto with explicit GPU settings fail instead of silently ignoring the requested configuration",
+        "Relabeling a Qwen3 fixture as qwen4exp fails mandatory architecture-metadata validation",
+        "Truncated GGUF tensor payload is rejected by the independent loader",
+        "Four independent CPU sequences execute within two worker threads with reproducible token checksums",
+        "Benchmark excludes warmup/load/tokenization and derives rates from paired measured durations and executed steps",
+        "Saved benchmark JSON exactly matches the reported samples",
+        "Invalid concurrency and warmup settings fail explicitly",
+        "Benchmark report output equal to the input checkpoint is rejected with all model bytes preserved",
+        "Benchmark report output hard-linked to the input checkpoint is rejected without modifying either path",
+        "Historical nextora-cli executable aliases the same native engine and executes generation"
+      ],
+      "scope": "Actual standalone CPU CLI and synthetic-model execution; not HTTP, GPU or pretrained-model quality",
+      "elapsed_seconds": null,
+      "original_report_sha256": "9e86f083f1e0193b283dea914a662951d50e112b6cbd94463c97cb04beddced6"
+    }
+  },
+  "hosted_browser_evidence": {
+    "commit": "434e7e0361ebb502eb5483a506280e6532133843",
+    "run_id": 46779883728,
+    "run_url": "https://github.com/jamesoneill/forge9070/actions/runs/46779883728",
+    "job": "Native engine checks (ubuntu-24.04)",
+    "job_id": 143114961519,
+    "step": "Exercise the served UI in desktop and mobile Chromium",
+    "conclusion": "success",
+    "completed_at_utc": "2026-12-02T00:43:26Z",
+    "production_ui_and_browser_validator_unchanged_in_follow_up": true,
+    "scope": "This step executes the ordinary, setup, long-context and router UI harnesses. It is not the conclusion of the entire Linux job.",
+    "current_revision_ci": "Read the exact current PR head checks; their result is not inferred from this implementation-commit browser evidence."
+  },
+  "source_sha256": {
+    ".github/workflows/ci.yml": "ed896b312c7896bae3662d811fd26c100400379b86b5ba0c7fe2a75d810355a0",
+    "README.md": "f93223b0e67670716b6b0207249dbe3d5b58635d7eb3cd0f32711460d662d7d9",
+    "crates/nextora-engine/src/lib.rs": "ce41f879c13d4d2646eda09b553936a980ba3fe490ecb306c03658845517e062",
+    "crates/nextora-engine/src/memory.rs": "ae7bd4ff57350186397578dafbe0baa37cd119accb95ae6ee44c39e8185df19c",
+    "crates/nextora-engine/src/runtime.rs": "0348d0e25e98272240f859fab87eba6db1b80f99f92bf74eab42f8c44ee3cf99",
+    "crates/nextora-engine/src/server.rs": "a31259d5110fd436515c7a400c3e01831ebf00a482c10f922c093d7d5b4e24c5",
+    "crates/nextora-engine/src/server/control.rs": "475b9ff64de532d683b0451150bc268570de518fb34703ece3067c232276ae4a",
+    "crates/nextora-engine/src/server/insight.rs": "c159ee1ee7f7c1533e97c4b2f6e0167f035566ae210a940e8f78abafcb3735e0",
+    "crates/nextora-engine/src/ui/app.js": "9074fc4ef7bfd00ac3490b82afcb41cffcb82bfcc7aaae227af02547f2cf8ca6",
+    "crates/nextora-engine/src/ui/chat.js": "76dbb8f56eb4065a3d8c1655334d2d4cad4d7e6d6748f30bde80a884895e5dcc",
+    "crates/nextora-engine/src/ui/index.html": "af71fdad79793cdf89978e5d6d11f24e2ad0d59af54e786da42822fb879b9552",
+    "crates/nextora-engine/src/ui/style.css": "46f728a951b71550d6a826e9b9647d5b5f8ccd2c289cfdd7736a75983684ecbf",
+    "crates/nextora-engine/src/vulkan/context.rs": "f9b6aec6a901444d8582b57095e79eda114df3e0d8cd44424d1d79e7318e8fd9",
+    "crates/nextora-engine/src/vulkan/facade.rs": "b6c764c8de2aa0abc2bf3327ec904a99f67d89265873d81b2f15431ecfb8f055",
+    "crates/nextora-engine/src/vulkan/mod.rs": "41008afb3a2aae3199cdb782282ac74bd06d64dea65d46c2aaf062fe86bc9ccd",
+    "crates/nextora-engine/src/vulkan/resident.rs": "20853fc3e764e10a0a992bfb0454d09e36bf37742f57ef170c7f38019199206b",
+    "docs/NATIVE-ENGINE.md": "fa323cecd921828e07d28252bbd13cc06d4735c9d24a7cf38967f68059713634",
+    "crates/nextora-engine/src/runtime_managed.rs": "2a09bdc8c2efc947ba93cf97665e4e9344713fe8fd23d3ccefe615e5b2b21cbb",
+    "crates/nextora-engine/src/runtime_managed_tests.rs": "c6b7c35fadb55f1ea0fe6a5d8fcac67b43da37587e7f4556d497a83e61e8e34e",
+    "crates/nextora-engine/src/server/router.rs": "6e6e3c413891b292ab88a35b89d31dbe2e683a2160518cdfbb0788655d6f212c",
+    "crates/nextora-engine/src/ui/router.js": "731900f1b7e02067eb8db65dfe8b32e4a78e441576a8e464bd4bb204102ea266",
+    "crates/nextora-engine/src/vulkan/managed.rs": "10aaac03246ec7015459e840b0269092e0607a3b7c209a5c7ccfa86552ca9835",
+    "docs/MODEL-ROUTER.md": "d01c0547b82dcaf47e24052f7938abf5d49388e2e8930df8aa782f12a4eff014",
+    "scripts/validate-native-router-ui.py": "bafdae717eab095b9c3fe548d2b6e99ba9867ff2c4f349ff6076a57d0d96f390",
+    "scripts/validate-native-router.py": "e30e0a0b3c475f2d88a1468cbe3c1e0e7d638e074a06e88f5dc0f2c8201a5a0c"
+  },
+  "scope": {
+    "architecture": "dense qwen3",
+    "backends": [
+      "cpu",
+      "vulkan"
+    ],
+    "gpu_policy": "standard arithmetic and F32 GPU KV",
+    "routing": "exact IDs and configured ordered aliases; no learned semantic classifier",
+    "host_measurement": "planned allowances, not exact process RSS",
+    "pretrained_model_quality_tested": false,
+    "physical_gpu_performance_tested": false,
+    "local_browser": "launch blocked by OS process-singleton socket restriction; zero page checks"
+  }
+}

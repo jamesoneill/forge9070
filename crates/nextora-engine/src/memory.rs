@@ -31,6 +31,17 @@ pub fn plan_with_kv(source: &Gguf, context: usize, slots: usize, host_state: boo
         available_memory()?, precision, placement, ram_cap_mib)
 }
 
+/// Geometry against the manager's configured allowance. Current RAM occupancy
+/// is checked when an admitted load starts, after idle-model eviction can run.
+pub(crate) fn plan_for_managed_residency(source: &Gguf, context: usize, slots: usize,
+    host_state: bool, margin_mib: usize, planning_budget: u64) -> Result<HostMemoryPlan> {
+    let allowance = (margin_mib as u64).checked_mul(1024 * 1024)
+        .and_then(|margin| planning_budget.checked_add(margin))
+        .context("managed host planning allowance overflow")?;
+    plan_available_kv(source, context, slots, host_state, Some(0), margin_mib,
+        allowance, KvPrecision::F32, KvPlacement::Gpu, None)
+}
+
 // Existing CPU geometry remains independently testable without hardware/RAM allocation.
 #[cfg(test)]
 fn plan_available(source: &Gguf, context: usize, slots: usize, host_state: bool,

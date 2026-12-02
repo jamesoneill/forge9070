@@ -99,6 +99,14 @@ enum AllocationClass {
     Host,
 }
 
+/// Exact owned VkDeviceMemory requirements for a prospective buffer. Driver
+/// objects (pipelines/descriptor pools) are covered by separate planning margins.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AllocationRequirements {
+    pub gpu_bytes: u64,
+    pub host_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceOptions {
     pub device_index: Option<usize>,
@@ -1072,6 +1080,72 @@ impl Device {
     ) -> Result<Arc<Buffer>> {
         self.buffer_placed(bytes, usage, host, false)
     }
+
+    fn memory_type_for_buffer(
+        &self,
+        req: vk::MemoryRequirements,
+        host: bool,
+        ram_storage: bool,
+    ) -> Result<(u32, AllocationClass, bool)> {
+        let required = if host {
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+        } else {
+            vk::MemoryPropertyFlags::empty()
+        };
+        let preferred = if host {
+            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let is_software = self.info["software"].as_bool().unwrap_or(false);
+        let memory_type = (0..self.memory.memory_type_count)
+            .filter(|i| {
+                let ty = self.memory.memory_types[*i as usize];
+                let local = self.memory.memory_heaps[ty.heap_index as usize]
+                    .flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                req.memory_type_bits & (1u32 << i) != 0
+                    && ty.property_flags.contains(required)
+                    && (!ram_storage || !local || is_software)
+                    && (host || ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            })
+            .max_by_key(|i| {
+                let ty = self.memory.memory_types[*i as usize];
+                let local = self.memory.memory_heaps[ty.heap_index as usize]
+                    .flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                (u32::from(host && !local), (ty.property_flags & preferred).as_raw().count_ones())
+            })
+            .with_context(|| format!("no compatible Vulkan memory type (host visible={host})"))?;
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        let system_ram = !self.memory.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            || (host && is_software);
+        let class = if system_ram { AllocationClass::Host } else { AllocationClass::Gpu };
+        Ok((memory_type, class, system_ram))
+    }
+
+    /// Query the same buffer shape and heap selection as storage()/host(),
+    /// without allocating memory, uploading a checkpoint, or submitting work.
+    pub(crate) fn buffer_requirements(&self, bytes: usize, host: bool) -> Result<AllocationRequirements> {
+        ensure!(bytes > 0, "zero-sized Vulkan buffer");
+        if !host {
+            ensure!(bytes <= self.properties.limits.max_storage_buffer_range as usize,
+                "managed buffer exceeds adapter storage-buffer limit");
+        }
+        let size = bytes.checked_add(3).context("buffer size overflow")? & !3;
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if !host { usage |= vk::BufferUsageFlags::STORAGE_BUFFER; }
+        let raw = unsafe {
+            self.raw.create_buffer(&vk::BufferCreateInfo::default()
+                .size(size as u64).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
+        }.context("create managed memory-planning buffer")?;
+        let req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
+        let placement = self.memory_type_for_buffer(req, host, false);
+        unsafe { self.raw.destroy_buffer(raw, None); }
+        let (_, class, _) = placement?;
+        Ok(match class {
+            AllocationClass::Gpu => AllocationRequirements { gpu_bytes: req.size, host_bytes: 0 },
+            AllocationClass::Host => AllocationRequirements { gpu_bytes: 0, host_bytes: req.size },
+        })
+    }
     fn buffer_placed(
         self: &Arc<Self>,
         bytes: usize,
@@ -1099,54 +1173,12 @@ impl Device {
         }
         .context("create Vulkan buffer")?;
         let req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
-        let required = if host {
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-        } else {
-            vk::MemoryPropertyFlags::empty()
-        };
-        let preferred = if host {
-            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED
-        } else {
-            vk::MemoryPropertyFlags::DEVICE_LOCAL
-        };
-        let is_software = self.info["software"].as_bool().unwrap_or(false);
-        let memory_type = (0..self.memory.memory_type_count)
-            .filter(|i| {
-                let ty = self.memory.memory_types[*i as usize];
-                let local = self.memory.memory_heaps[ty.heap_index as usize]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                req.memory_type_bits & (1u32 << i) != 0
-                    && ty.property_flags.contains(required)
-                    && (!ram_storage || !local || is_software)
-                    && (host
-                        || ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-            })
-            .max_by_key(|i| {
-                let ty = self.memory.memory_types[*i as usize];
-                let local = self.memory.memory_heaps[ty.heap_index as usize]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                (
-                    u32::from(host && !local),
-                    (ty.property_flags & preferred).as_raw().count_ones(),
-                )
-            });
-        let Some(memory_type) = memory_type else {
-            unsafe { self.raw.destroy_buffer(raw, None) };
-            bail!("no compatible Vulkan memory type (host visible={host})");
-        };
-        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
-        let system_ram = !self.memory.memory_heaps[heap]
-            .flags
-            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-            || (host && is_software);
-        let class = if system_ram {
-            AllocationClass::Host
-        } else {
-            AllocationClass::Gpu
+        let (memory_type, class, system_ram) = match self.memory_type_for_buffer(req, host, ram_storage) {
+            Ok(placement) => placement,
+            Err(error) => {
+                unsafe { self.raw.destroy_buffer(raw, None) };
+                return Err(error);
+            }
         };
         if let Err(e) = self.reserve_class(class, req.size) {
             unsafe { self.raw.destroy_buffer(raw, None) };

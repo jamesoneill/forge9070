@@ -511,6 +511,29 @@ impl GpuModel {
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
     ) -> Result<Self> {
+        Self::load_impl(source, context, options, progress, None)
+    }
+
+    pub(crate) fn load_on_device(
+        source: Arc<Gguf>,
+        context: usize,
+        device: Arc<Device>,
+        progress: super::UploadProgress<'_>,
+    ) -> Result<Self> {
+        ensure!(!device.fast_math && !device.direct_experts
+            && device.kv_precision == super::KvPrecision::F32
+            && device.kv_placement == KvPlacement::Gpu,
+            "managed Vulkan residency requires F32 GPU KV and standard arithmetic");
+        Self::load_impl(source, context, DeviceOptions::default(), progress, Some(device))
+    }
+
+    fn load_impl(
+        source: Arc<Gguf>,
+        context: usize,
+        options: DeviceOptions,
+        progress: super::UploadProgress<'_>,
+        shared: Option<Arc<Device>>,
+    ) -> Result<Self> {
         // Reuse the independent loader's geometry/semantic validation, never
         // inference or weights from the compatibility engine.
         let checked = Model::load(Arc::clone(&source), context)?;
@@ -520,12 +543,16 @@ impl GpuModel {
             "resident Vulkan graph supports ordinary qwen3/qwen3moe; use the explicit hybrid engine for extended architectures"
         );
         drop(checked);
+        ensure!(shared.is_none() || (config.architecture == "qwen3" && config.expert_count == 0),
+            "managed Vulkan residency currently supports dense qwen3 only");
         let cache = if config.expert_count > 0 {
             Some(super::hybrid::GpuMatvecExecutor::new(options.clone())?)
         } else {
             None
         };
-        let device = if let Some(cache) = &cache {
+        let device = if let Some(device) = shared {
+            device
+        } else if let Some(cache) = &cache {
             cache.device()
         } else {
             Device::new(&options)?

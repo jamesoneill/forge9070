@@ -129,6 +129,8 @@ jobs:
         run: python scripts/validate-nextora.py --binary target/release/${{ matrix.executable }} --frontend target/release/${{ matrix.frontend }} --output artifacts/ci-cli.json
       - name: Check HTTP, streaming, queues and cancellation
         run: python scripts/validate-native-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-api.json
+      - name: Check on-demand model routing and eviction
+        run: python scripts/validate-native-router.py --binary target/release/${{ matrix.executable }} --backend cpu --output artifacts/ci-router-cpu.json
       - name: Check per-model tuning worker and saved-result lifecycle
         run: python scripts/validate-native-tuning.py --binary target/release/${{ matrix.executable }}
       - name: Check model preparation, restoration and dense-model chat
@@ -156,12 +158,22 @@ jobs:
           python scripts/validate-native-setup-ui.py --binary target/release/${{ matrix.executable }} --chromium "$NEXTORA_CHROMIUM"
           python scripts/validate-native-long-context.py --binary target/release/${{ matrix.executable }} \
             --chromium "$NEXTORA_CHROMIUM" --output artifacts/ci-long-context-ui.json
+          python scripts/validate-native-router-ui.py --binary target/release/${{ matrix.executable }} \
+            --chromium "$NEXTORA_CHROMIUM" --screenshots-dir artifacts/ui/router \
+            --output artifacts/ci-router-ui.json
       - name: Install the software Vulkan correctness runtime
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes libvulkan1 mesa-vulkan-drivers
           python -c 'import glob, os; paths = glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json"); assert len(paths) == 1, paths; open(os.environ["GITHUB_ENV"], "a").write("VK_ICD_FILENAMES=" + paths[0] + "\n")'
+      - name: Check shared-device model routing
+        if: runner.os == 'Linux'
+        env:
+          NEXTORA_VULKAN_TEST: '1'
+        run: |
+          cargo test --locked -p nextora-engine --lib managed_ -- --ignored --test-threads=1
+          python scripts/validate-native-router.py --binary target/release/nextora --backend vulkan --output artifacts/ci-router-vulkan.json
       - name: Check Vulkan kernels and all-expert retention
         if: runner.os == 'Linux'
         env:
@@ -216,7 +228,7 @@ jobs:
           name: validation-${{ matrix.os }}
           path: |
             artifacts/ci-*.json
-            artifacts/ui/*.png
+            artifacts/ui/**/*.png
           if-no-files-found: ignore
           retention-days: 14
 

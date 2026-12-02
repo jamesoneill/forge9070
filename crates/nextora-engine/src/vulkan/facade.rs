@@ -19,6 +19,13 @@ pub enum GpuSequence {
     Qwen38(qwen38::QwenGpuSequence),
 }
 impl GpuModel {
+    pub(crate) fn load_on_device(
+        source: Arc<Gguf>, context: usize, device: Arc<super::Device>,
+        progress: super::UploadProgress<'_>,
+    ) -> Result<Self> {
+        Ok(Self::Ordinary(resident::GpuModel::load_on_device(source, context, device, progress)?))
+    }
+
     pub fn load(source: Arc<Gguf>, context: usize, options: DeviceOptions) -> Result<Self> {
         Self::load_with_progress(source, context, options, &|_, _, _, _, _| {})
     }
