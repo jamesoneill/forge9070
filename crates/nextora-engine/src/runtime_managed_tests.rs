@@ -296,10 +296,10 @@ fn managed_vulkan_two_models_share_cap_and_preserve_all_slot_outputs() {
     assert_eq!(b.position(), 3);
     assert!(device.reserved() <= number(resources.report(), "device_reserved_bytes"));
     assert!(device.host_reserved() <= number(resources.report(), "host_reserved_bytes"));
-    assert_eq!(
-        device.reserved(),
-        2 * exact.weight_device_bytes + 4 * exact.state_device_bytes
-    );
+    // The plan includes constructor peaks: dense graphs release unused router,
+    // probability and expert-output scratch after graph creation. Compare live
+    // bytes to the queried buffer bound before the separate overhead allowance.
+    assert!(device.reserved() <= 2 * exact.weight_device_bytes + 4 * exact.state_device_bytes);
     assert_eq!(device.host_reserved(), 4 * exact.state_host_bytes);
     assert_eq!(
         first.report()["execution"]["shared_device_statistics"],

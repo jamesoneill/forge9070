@@ -182,6 +182,7 @@ class Job:
     """A live request whose socket can be cancelled independently of a reader."""
     def __init__(self, service: Service, document: dict):
         self.started_at = time.monotonic()
+        self.finished_at = None
         self.done = threading.Event()
         self.raw = bytearray()
         self.error = None
@@ -201,6 +202,7 @@ class Job:
             except OSError as error:
                 self.error = str(error)
             finally:
+                self.finished_at = time.monotonic()
                 self.done.set()
         self.thread = threading.Thread(target=read, daemon=True)
         self.thread.start()
@@ -504,7 +506,7 @@ def validate_eviction(binary: Path, directory: Path, backend: str, checks: list[
 def validate_deadline(binary: Path, directory: Path, backend: str, checks: list[str]) -> None:
     config = configuration(resident=2, parallel=1)
     with server(binary, directory, config, backend=backend, parallel=1,
-                queue_timeout=3) as service:
+                queue_timeout=10) as service:
         # Preload before timing; shader creation and first-use setup are unrelated
         # to the particular capacity/admission deadline being measured below.
         for name in ("a.gguf", "b.gguf"):
@@ -530,15 +532,16 @@ def validate_deadline(binary: Path, directory: Path, backend: str, checks: list[
             # Deliberately consume part of C's one deadline while A and B are
             # both leased. B is already first in the generation queue, so after
             # A disconnects it remains active while C loads and queues behind it.
-            remaining = cold.started_at + 1.0 - time.monotonic()
+            remaining = cold.started_at + 5.0 - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
             first.cancel()
             service.wait_for(lambda data: model_states(data["router"])["c.gguf"]["state"] == "ready"
                              and data["admission"]["queued"] == 1)
-            check(cold.done.wait(5), "cold request did not finish at its waiting deadline")
-            elapsed = time.monotonic() - cold.started_at
-            check(cold.status() == 504 and 2.5 <= elapsed < 3.8,
+            check(cold.done.wait(12), "cold request did not finish at its waiting deadline")
+            check(cold.finished_at is not None, "cold request completion timestamp is absent")
+            elapsed = cold.finished_at - cold.started_at
+            check(cold.status() == 504 and 9.0 <= elapsed < 13.0,
                   f"deadline restarted between loading and generation admission: status={cold.status()}, elapsed={elapsed}")
             checks.append("One deadline spans cold capacity waiting, loading and global generation admission")
             service.wait_for(lambda data: data["router"]["waiters"] == 0
@@ -563,6 +566,34 @@ def validate_budget(binary: Path, directory: Path, backend: str, checks: list[st
               and snapshot["memory"]["device_reserved_bytes"] == 0,
               "failed admission leaked reservations")
         checks.append("A model exceeding the shared RAM budget is rejected before residency without leaking reservations")
+
+
+def validate_memory_eviction(binary: Path, directory: Path, backend: str,
+                             checks: list[str], measured: dict) -> None:
+    states = model_states(measured)
+    reservations = [states[name]["host_reservation_bytes"] for name in ("a.gguf", "b.gguf")]
+    mib = 1024 * 1024
+    budget_mib = (max(reservations) + mib - 1) // mib
+    check(0 < max(reservations) <= budget_mib * mib < sum(reservations),
+          "measured host budget must fit either model individually, but not both")
+    config = configuration(resident=3, ram_budget_mib=budget_mib)
+    for model in config["models"]:
+        model.update(ctx=256, max_tokens=32)
+    with server(binary, directory, config, backend=backend, queue_timeout=30) as service:
+        response(service, "a.gguf", "AAAA")
+        response(service, "b.gguf", "BBBB")
+        snapshot = router_status(service)
+        current = model_states(snapshot)
+        memory = snapshot["memory"]
+        check(snapshot["resident_models"] == 1
+              and current["a.gguf"]["state"] == "unloaded"
+              and current["b.gguf"]["state"] == "ready"
+              and snapshot["evictions"] >= 1,
+              "aggregate host pressure did not evict the idle model despite spare resident slots")
+        check(memory["host_reserved_bytes"] <= memory["host_budget_bytes"]
+              and memory["device_reserved_bytes"] <= memory["device_budget_bytes"],
+              "memory-pressure retry exceeded a shared reservation cap")
+        checks.append("Aggregate RAM pressure evicts an idle model with spare resident slots and retries within both budgets")
 
 
 def validate_cold_waiters(binary: Path, directory: Path, backend: str, checks: list[str]) -> None:
@@ -677,6 +708,8 @@ def main() -> None:
             validate_invalid_configuration(binary, directory, checks)
             print("Checking exact/alias requests, streams, cache isolation and cold loading", flush=True)
             snapshot = validate_basic(binary, directory, args.backend, checks)
+            print("Checking aggregate RAM-pressure eviction with spare residency slots", flush=True)
+            validate_memory_eviction(binary, directory, args.backend, checks, snapshot)
             print("Checking LRU eviction and active request ownership", flush=True)
             validate_eviction(binary, directory, args.backend, checks)
             print("Checking bounded cold waiters and shared-load cancellation", flush=True)

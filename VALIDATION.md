@@ -1,5 +1,25 @@
 # Nextora validation record
 
+## On-demand model routing, 2 December 2026
+
+The optional router now supports registered dense Qwen3 CPU/Vulkan models with
+coalesced cold loading, exact-ID/task-alias selection, shared memory admission,
+safe eviction and per-model state ownership. Local validation passed **256
+all-feature Rust tests**, the dedicated **two-model Vulkan gate**, **25 CPU and
+25 software-Vulkan router checks**, **30 existing API checks** and **21 existing
+CLI checks**. Both optimized all-feature executables built.
+
+Local Chromium was blocked before page launch by an OS socket restriction;
+no local UI pass is claimed. Hosted Linux CI passed the complete browser step,
+including the router suite, for the production implementation revision. The
+dated record distinguishes this from the current PR head's CI result.
+
+See the [completion record](docs/validation/router-2026-12-02.md),
+[structured evidence and source hashes](docs/validation/router-2026-12-02.json)
+and [router configuration guide](docs/MODEL-ROUTER.md). Fixtures are synthetic;
+physical GPU performance and pretrained quality remain unverified. Host
+reservations are planning allowances rather than total process RSS.
+
 ## Learned Vulkan DSpark and sampling, 1 December 2026
 
 The completed CLI path includes a resident Vulkan drafter, resident target taps

@@ -228,7 +228,7 @@ jobs:
           name: validation-${{ matrix.os }}
           path: |
             artifacts/ci-*.json
-            artifacts/ui/*.png
+            artifacts/ui/**/*.png
           if-no-files-found: ignore
           retention-days: 14
 
