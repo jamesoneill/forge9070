@@ -99,6 +99,14 @@ enum AllocationClass {
     Host,
 }
 
+/// Exact owned VkDeviceMemory requirements for a prospective buffer. Driver
+/// objects (pipelines/descriptor pools) are covered by separate planning margins.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AllocationRequirements {
+    pub gpu_bytes: u64,
+    pub host_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceOptions {
     pub device_index: Option<usize>,
@@ -754,6 +762,8 @@ pub(crate) struct Device {
     fast_decode: Option<FastDecodeShaders>,
     expert_word_dispatches: AtomicU64,
     router_dispatches: AtomicU64,
+    sparse_flash: Option<vk::Pipeline>,
+    sparse_flash_dispatches: AtomicU64,
     #[cfg(test)]
     pub(crate) diagnostic_pipeline_mode: DiagnosticPipelineMode,
     info: Value,
@@ -941,6 +951,14 @@ impl Device {
         };
         info["tiled_scores_available"] = json!(attention.scores.is_some());
         info["long_attention_available"] = json!(attention.values.is_some());
+        #[cfg(feature = "experimental-sparse-attention")]
+        let sparse_flash = compile_compute_shader(
+            &raw, pipeline_layout, include_bytes!("sparse_attention.spv"),
+        ).ok();
+        #[cfg(not(feature = "experimental-sparse-attention"))]
+        let sparse_flash = None;
+        info["sparse_flash_attention_available"] = json!(sparse_flash.is_some());
+        info["sparse_flash_attention_performance_verified"] = json!(false);
         let direct_experts = info["direct_expert_weights_enabled"]
             .as_bool()
             .unwrap_or(false);
@@ -960,6 +978,8 @@ impl Device {
             fast_decode,
             expert_word_dispatches: AtomicU64::new(0),
             router_dispatches: AtomicU64::new(0),
+            sparse_flash,
+            sparse_flash_dispatches: AtomicU64::new(0),
             #[cfg(test)]
             diagnostic_pipeline_mode: DIAGNOSTIC_PIPELINE_MODE.get(),
             info,
@@ -993,6 +1013,9 @@ impl Device {
     pub fn info(&self) -> Value {
         self.info.clone()
     }
+    pub(crate) fn sparse_flash_available(&self) -> bool {
+        self.sparse_flash.is_some()
+    }
     pub fn reserved(&self) -> u64 {
         self.allocated.load(Ordering::Relaxed)
     }
@@ -1008,6 +1031,7 @@ impl Device {
         "total_live_allocation_bytes":self.reserved().saturating_add(self.host_reserved()),
         "expert_word_dispatches":self.expert_word_dispatches.load(Ordering::Relaxed),
         "f32_router_dispatches":self.router_dispatches.load(Ordering::Relaxed),
+        "sparse_flash_attention_dispatches":self.sparse_flash_dispatches.load(Ordering::Relaxed),
         "direct_expert_weights_enabled":self.direct_experts,
         "direct_expert_weights_supported":self.info["direct_expert_weights_supported"],
         "kv_placement":self.kv_placement.as_str(),
@@ -1056,6 +1080,72 @@ impl Device {
     ) -> Result<Arc<Buffer>> {
         self.buffer_placed(bytes, usage, host, false)
     }
+
+    fn memory_type_for_buffer(
+        &self,
+        req: vk::MemoryRequirements,
+        host: bool,
+        ram_storage: bool,
+    ) -> Result<(u32, AllocationClass, bool)> {
+        let required = if host {
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+        } else {
+            vk::MemoryPropertyFlags::empty()
+        };
+        let preferred = if host {
+            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let is_software = self.info["software"].as_bool().unwrap_or(false);
+        let memory_type = (0..self.memory.memory_type_count)
+            .filter(|i| {
+                let ty = self.memory.memory_types[*i as usize];
+                let local = self.memory.memory_heaps[ty.heap_index as usize]
+                    .flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                req.memory_type_bits & (1u32 << i) != 0
+                    && ty.property_flags.contains(required)
+                    && (!ram_storage || !local || is_software)
+                    && (host || ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            })
+            .max_by_key(|i| {
+                let ty = self.memory.memory_types[*i as usize];
+                let local = self.memory.memory_heaps[ty.heap_index as usize]
+                    .flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                (u32::from(host && !local), (ty.property_flags & preferred).as_raw().count_ones())
+            })
+            .with_context(|| format!("no compatible Vulkan memory type (host visible={host})"))?;
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        let system_ram = !self.memory.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            || (host && is_software);
+        let class = if system_ram { AllocationClass::Host } else { AllocationClass::Gpu };
+        Ok((memory_type, class, system_ram))
+    }
+
+    /// Query the same buffer shape and heap selection as storage()/host(),
+    /// without allocating memory, uploading a checkpoint, or submitting work.
+    pub(crate) fn buffer_requirements(&self, bytes: usize, host: bool) -> Result<AllocationRequirements> {
+        ensure!(bytes > 0, "zero-sized Vulkan buffer");
+        if !host {
+            ensure!(bytes <= self.properties.limits.max_storage_buffer_range as usize,
+                "managed buffer exceeds adapter storage-buffer limit");
+        }
+        let size = bytes.checked_add(3).context("buffer size overflow")? & !3;
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if !host { usage |= vk::BufferUsageFlags::STORAGE_BUFFER; }
+        let raw = unsafe {
+            self.raw.create_buffer(&vk::BufferCreateInfo::default()
+                .size(size as u64).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
+        }.context("create managed memory-planning buffer")?;
+        let req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
+        let placement = self.memory_type_for_buffer(req, host, false);
+        unsafe { self.raw.destroy_buffer(raw, None); }
+        let (_, class, _) = placement?;
+        Ok(match class {
+            AllocationClass::Gpu => AllocationRequirements { gpu_bytes: req.size, host_bytes: 0 },
+            AllocationClass::Host => AllocationRequirements { gpu_bytes: 0, host_bytes: req.size },
+        })
+    }
     fn buffer_placed(
         self: &Arc<Self>,
         bytes: usize,
@@ -1083,54 +1173,12 @@ impl Device {
         }
         .context("create Vulkan buffer")?;
         let req = unsafe { self.raw.get_buffer_memory_requirements(raw) };
-        let required = if host {
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-        } else {
-            vk::MemoryPropertyFlags::empty()
-        };
-        let preferred = if host {
-            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED
-        } else {
-            vk::MemoryPropertyFlags::DEVICE_LOCAL
-        };
-        let is_software = self.info["software"].as_bool().unwrap_or(false);
-        let memory_type = (0..self.memory.memory_type_count)
-            .filter(|i| {
-                let ty = self.memory.memory_types[*i as usize];
-                let local = self.memory.memory_heaps[ty.heap_index as usize]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                req.memory_type_bits & (1u32 << i) != 0
-                    && ty.property_flags.contains(required)
-                    && (!ram_storage || !local || is_software)
-                    && (host
-                        || ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-            })
-            .max_by_key(|i| {
-                let ty = self.memory.memory_types[*i as usize];
-                let local = self.memory.memory_heaps[ty.heap_index as usize]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                (
-                    u32::from(host && !local),
-                    (ty.property_flags & preferred).as_raw().count_ones(),
-                )
-            });
-        let Some(memory_type) = memory_type else {
-            unsafe { self.raw.destroy_buffer(raw, None) };
-            bail!("no compatible Vulkan memory type (host visible={host})");
-        };
-        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
-        let system_ram = !self.memory.memory_heaps[heap]
-            .flags
-            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-            || (host && is_software);
-        let class = if system_ram {
-            AllocationClass::Host
-        } else {
-            AllocationClass::Gpu
+        let (memory_type, class, system_ram) = match self.memory_type_for_buffer(req, host, ram_storage) {
+            Ok(placement) => placement,
+            Err(error) => {
+                unsafe { self.raw.destroy_buffer(raw, None) };
+                return Err(error);
+            }
         };
         if let Err(e) = self.reserve_class(class, req.size) {
             unsafe { self.raw.destroy_buffer(raw, None) };
@@ -1268,7 +1316,7 @@ impl Drop for Device {
             let _ = self.raw.device_wait_idle();
             if let Some(shaders) = &self.fast_decode { shaders.destroy(&self.raw); }
             if let Some(direct) = self.direct_pipeline { direct.destroy(&self.raw); }
-            for pipeline in [self.attention.scores, self.attention.values].into_iter().flatten() {
+            for pipeline in [self.attention.scores, self.attention.values, self.sparse_flash].into_iter().flatten() {
                 self.raw.destroy_pipeline(pipeline, None);
             }
             self.raw.destroy_pipeline(self.pipeline, None);
@@ -1561,6 +1609,45 @@ impl Commands {
                 }
             }
         }
+        if matches!(push.0[0], 135 | 136) {
+            use crate::sparse_attention::{CHUNK_CELLS, Shape, partial_elements};
+            ensure!(!array_weights, "sparse Flash Attention requires ordinary descriptors");
+            let shape = Shape {
+                heads: push.0[2] as usize,
+                kv_heads: push.0[3] as usize,
+                width: push.0[4] as usize,
+            };
+            let capacity = push.0[1] as usize;
+            let partial_bytes = (partial_elements(shape, capacity)? * 4) as u64;
+            let chunks = capacity.div_ceil(CHUNK_CELLS);
+            ensure!(
+                push.0[5] as usize == chunks && push.0[6] > 0 && push.0[15] == 0,
+                "invalid sparse Flash Attention push constants"
+            );
+            if push.0[0] == 135 {
+                let kv_bytes = push.0[6] as u64 * shape.kv_heads as u64 * shape.width as u64 * 4;
+                ensure!(
+                    groups == [chunks, shape.heads, 1]
+                        && buffers[1].size >= (shape.heads * shape.width * 4) as u64
+                        && buffers[2].size >= kv_bytes
+                        && buffers[3].size >= partial_bytes
+                        && buffers[4].size >= kv_bytes
+                        && buffers[5].size >= ((capacity + 1) * 4) as u64,
+                    "sparse Flash Attention buffers/dispatch do not match geometry"
+                );
+            } else {
+                ensure!(
+                    groups[2] == 1
+                        && groups[0].saturating_mul(groups[1]) >= shape.heads
+                        && buffers[1].size >= partial_bytes
+                        && buffers[3].size >= (shape.heads * shape.width * 4) as u64,
+                    "sparse Flash Attention merge buffers/dispatch do not match geometry"
+                );
+            }
+            compute.pipeline = self.device.sparse_flash.context(
+                "experimental sparse Flash Attention shader is unavailable",
+            )?;
+        }
         let layout = [compute.set_layout];
         let set = unsafe {
             self.device.raw.allocate_descriptor_sets(
@@ -1756,6 +1843,9 @@ impl Commands {
             }
         }
         self.device.dispatches.fetch_add(1, Ordering::Relaxed);
+        if matches!(push.0[0], 135 | 136) {
+            self.device.sparse_flash_dispatches.fetch_add(1, Ordering::Relaxed);
+        }
         if barrier_after {
             self.compute_barrier();
         } else {

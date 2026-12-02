@@ -2,7 +2,7 @@
 use super::{DeviceOptions, qwen38, resident};
 use crate::{
     gguf::{Gguf, Value as GgufValue},
-    model::{Config, Step},
+    model::{Config, Step, TappedStep},
 };
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -19,6 +19,13 @@ pub enum GpuSequence {
     Qwen38(qwen38::QwenGpuSequence),
 }
 impl GpuModel {
+    pub(crate) fn load_on_device(
+        source: Arc<Gguf>, context: usize, device: Arc<super::Device>,
+        progress: super::UploadProgress<'_>,
+    ) -> Result<Self> {
+        Ok(Self::Ordinary(resident::GpuModel::load_on_device(source, context, device, progress)?))
+    }
+
     pub fn load(source: Arc<Gguf>, context: usize, options: DeviceOptions) -> Result<Self> {
         Self::load_with_progress(source, context, options, &|_, _, _, _, _| {})
     }
@@ -29,8 +36,8 @@ impl GpuModel {
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
     ) -> Result<Self> {
-        if source.meta.get("general.architecture").and_then(GgufValue::as_str) == Some("qwen35") {
-            bail!("Qwen3.5/Qwen3.8 dense currently supports the native CPU or Hybrid backend; the resident Vulkan graph is not implemented");
+        if let Some(arch @ ("qwen35" | "minicpm5_moe")) = source.meta.get("general.architecture").and_then(GgufValue::as_str) {
+            bail!("{arch} currently supports the native CPU or Hybrid backend; the resident Vulkan graph is not implemented");
         }
         if source
             .meta
@@ -95,6 +102,12 @@ impl GpuModel {
             Self::Qwen38(m) => m.memory_stats(),
         }
     }
+    pub(crate) fn shared_device(&self) -> Result<Arc<super::Device>> {
+        match self {
+            Self::Ordinary(model) => Ok(model.shared_device()),
+            Self::Qwen38(_) => bail!("learned DSpark requires an ordinary dense Qwen3 target device"),
+        }
+    }
     pub fn new_sequence(&self) -> Result<GpuSequence> {
         match self {
             Self::Ordinary(m) => Ok(GpuSequence::Ordinary(m.new_sequence()?)),
@@ -105,6 +118,64 @@ impl GpuModel {
         match (self, s) {
             (Self::Ordinary(m), GpuSequence::Ordinary(s)) => m.step_into(s, token, out),
             (Self::Qwen38(m), GpuSequence::Qwen38(s)) => m.step_into(s, token, out),
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn speculative_verification_mode(&self) -> Result<&'static str> {
+        match self {
+            Self::Ordinary(model) => model.speculative_verification_mode(),
+            Self::Qwen38(_) => bail!("speculative verification does not support Qwen4Exp recurrent state"),
+        }
+    }
+    pub(crate) fn verify_tokens(
+        &self, s: &mut GpuSequence, tokens: &[u32], outputs: &mut Vec<Step>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.verify_tokens(sequence, tokens, outputs)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("speculative verification does not support Qwen4Exp recurrent state")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn rewind_speculative(&self, s: &mut GpuSequence, position: usize) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.rewind_speculative(sequence, position)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("speculative rollback does not support Qwen4Exp recurrent state")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn step_with_taps(
+        &self, s: &mut GpuSequence, token: u32, layers: &[usize], project_output: bool,
+        output: &mut Step, taps: &mut Vec<f32>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.step_with_taps(sequence, token, layers, project_output, output, taps)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("DSpark target taps require dense ordinary Qwen3")
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
+        }
+    }
+    pub(crate) fn verify_tokens_with_taps(
+        &self, s: &mut GpuSequence, tokens: &[u32], layers: &[usize],
+        outputs: &mut Vec<TappedStep>,
+    ) -> Result<()> {
+        match (self, s) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(sequence)) => {
+                model.verify_tokens_with_taps(sequence, tokens, layers, outputs)
+            }
+            (Self::Qwen38(_), GpuSequence::Qwen38(_)) => {
+                bail!("DSpark target taps require dense ordinary Qwen3")
+            }
             _ => bail!("GPU model and sequence architectures differ"),
         }
     }

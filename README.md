@@ -77,6 +77,21 @@ for changes since the recording.
 
 ## Quick start
 
+### Serve several small models on demand
+
+The native router keeps a registered collection of dense Qwen3 models available
+through one API. Exact model IDs and configured task aliases load models lazily;
+idle models are evicted under shared RAM reservations and a shared Vulkan
+allocation budget. The console shows residency and provides preload/unload
+controls. CPU and standard F32 Vulkan context execution are supported initially.
+
+```bash
+nextora serve --models-dir ./models --router-config ./router.json --backend auto --open-ui
+```
+
+See the [model router guide](docs/MODEL-ROUTER.md) for the configuration format,
+request examples, memory policy, supported scope and validation commands.
+
 ### Windows: recommended first run
 
 The simplest way to start the local configuration UI on Windows is to run
@@ -321,6 +336,15 @@ requested context, making room in the expert cache when needed. Selecting a
 large context therefore does not reserve its full KV capacity at load time, but
 long conversations still need the corresponding memory.
 
+### Experimental performance work
+
+The [performance lab](docs/PERFORMANCE-LAB.md) documents optional MiniCPM5 MoE
+loading, sparse QSA attention, prompt-lookup and learned DSpark decoding, and a
+repeatable external ROCm/Vulkan comparison runner. Each experiment has explicit
+build/runtime selection and numerical checks. Synthetic and software Vulkan
+results establish implementation behavior; pretrained parity and physical GPU
+speed remain separate acceptance measurements.
+
 ## Engineering principles
 
 **Measure on the real workload.** Report checkpoint revision, quantization,
@@ -333,7 +357,7 @@ embedding rows, GPU expert storage and per-request state. All allocations need
 headroom; an estimate is not a reservation.
 
 **Show what is still missing.** The native engine does not claim Avalon's HIP
-kernels, custom IQ3_KS format, transfer/compute overlap, speculative decoding or
+kernels, custom IQ3_KS format, transfer/compute overlap or
 elastic reuse of unused KV memory. The [comparison](docs/AVALON-COMPARISON.md)
 records the actual relationship to the reference project.
 

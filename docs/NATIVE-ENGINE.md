@@ -7,6 +7,12 @@ text paths. The HTTP catalogue admits validated dense and MoE checkpoints.
 The `qwen35` adapter initially supports CPU and hybrid execution; resident
 Vulkan execution remains specific to the other implemented families.
 
+The [experimental performance lab](PERFORMANCE-LAB.md) adds opt-in MiniCPM5 MoE,
+sparse QSA attention, prompt-lookup and learned DSpark reference execution.
+MiniCPM5 requires its build feature and supports CPU/hybrid. Automatic backend
+selection checks architecture support before Vulkan discovery; explicit GPU
+settings remain binding. Each experiment documents its numerical and hardware limits.
+
 Use the `nextora` executable for the native engine. The auxiliary `nextora-cli` wrapper invokes the same native implementation. The earlier Strata compatibility server was retired. Its old model provider settings and port 8080 do not carry over automatically. The native runtime keeps the existing MIT and GGML attribution notices.
 
 ## Implemented scope
@@ -19,6 +25,7 @@ Use the `nextora` executable for the native engine. The auxiliary `nextora-cli` 
 | CPU | Direct quantized rows, existing AVX2/FMA/F16C selection where implemented, reusable per-sequence working memory |
 | Vulkan | Capability-selected adapters, packed-weight kernels, device-owned model state, reusable command resources, independent sequences |
 | Native API | Chat Completions JSON/SSE, embedded model template, text/function-call histories, model catalogue and idle switching |
+| Model router | Optional immutable registry, exact IDs/task aliases, on-demand dense Qwen3 CPU/Vulkan loading, bounded waits, shared memory reservations and idle eviction; see [router guide](MODEL-ROUTER.md) |
 | Configuration UI | Embedded browser panel, startup without a model, bounded folder scan, idle-only settings/load/unload and optional saved JSON profile |
 | Admission | One to four active requests, FIFO bounded wait queue, aggregate queued-prompt token budget, disconnect cancellation and deadlines |
 | Reuse | Exact executed-token prefix retains sequence state; optional request-level cache salt isolates agent namespaces; unrelated histories reset state |

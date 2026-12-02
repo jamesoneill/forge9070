@@ -328,6 +328,15 @@ pub(super) fn startup(
         }
     };
     profile.settings.validate(args)?;
+    if args.router_config.is_some() {
+        // A registry starts cold. Saved single-model profiles still supply the
+        // runtime defaults and directory, without eagerly allocating a model
+        // outside the registry's shared reservations or rewriting that profile.
+        profile.model = None;
+        profile.directory = Some(checked_directory(profile.directory.as_deref()
+            .context("router mode requires --models-dir or a profile directory")?)?);
+        return Ok((profile, BTreeMap::new(), None, None, None));
+    }
     let mut catalogue = BTreeMap::new();
     let mut startup_error = None;
     let mut desired_model = None;
@@ -443,7 +452,7 @@ pub(super) fn restore_in_background(server: &Arc<Server>, id: String) -> Result<
 }
 
 pub(super) fn native_backends(architecture: &str) -> &'static [&'static str] {
-    if architecture == "qwen35" { &["cpu", "hybrid"] } else { &["cpu", "vulkan", "hybrid"] }
+    crate::architecture_backends(architecture)
 }
 
 #[derive(Serialize)]
@@ -703,6 +712,8 @@ pub(super) fn config_value(server: &Server) -> Value {
         "desired_model": *server.desired_model.read().unwrap(),
         "settings": profile.settings, "models_dir": profile.directory, "model": profile.model,
         "settings_file": server.args.settings_file,
+        "router_config": server.args.router_config,
+        "router_enabled": server.router.is_some(),
         "effective_threads": server.pool.read().unwrap().current_num_threads(),
         "persistence": if server.args.settings_file.is_some() { "Successful changes are saved to the configured settings file." } else { "Changes apply to this process. Export settings and restart with --settings-file to retain them." },
         "startup": { "host": server.args.host, "port": server.args.port, "threads": server.threads, "max_connections": server.args.max_connections, "api_key_required": server.args.api_key.is_some() }
@@ -1063,6 +1074,7 @@ pub(super) fn asset(path: &str) -> Option<(&'static str, &'static str)> {
     match path {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", include_str!("../ui/index.html"))),
         "/ui/tuning.js" => Some(("application/javascript; charset=utf-8", include_str!("../ui/tuning.js"))),
+        "/ui/router.js" => Some(("application/javascript; charset=utf-8", include_str!("../ui/router.js"))),
         "/ui/chat.js" => Some(("application/javascript; charset=utf-8", include_str!("../ui/chat.js"))),
         "/ui/library.js" => Some(("application/javascript; charset=utf-8", include_str!("../ui/library.js"))),
         "/ui/app.js" => Some((

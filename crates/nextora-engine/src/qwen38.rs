@@ -34,6 +34,8 @@ pub struct Architecture {
     pub indexer_heads: usize,
     pub indexer_head_width: usize,
     pub indexer_token_budget: usize,
+    /// Opt-in exact online softmax over the existing QSA-selected cells.
+    pub sparse_flash_attention: bool,
     pub embedding_width_per_hash: usize,
     pub shared_expert_width: usize,
     pub text_only: bool,
@@ -752,6 +754,7 @@ impl Qwen38 {
             indexer_heads: ih,
             indexer_head_width: id,
             indexer_token_budget: budget,
+            sparse_flash_attention: crate::sparse_attention::requested()?,
             embedding_width_per_hash: ple_width,
             shared_expert_width: shared,
             text_only: true,
@@ -945,6 +948,17 @@ impl Qwen38 {
         } else {
             math::rope_inverse_frequencies(rot, base)?
         };
+        if a.sparse_flash_attention {
+            ensure!(a.indexer_heads > 0, "sparse Flash Attention requires a QSA indexer");
+            crate::sparse_attention::partial_elements(
+                crate::sparse_attention::Shape {
+                    heads: common.head_count,
+                    kv_heads: common.head_count_kv,
+                    width: common.head_dim,
+                },
+                common.context_length.min(a.indexer_token_budget + 3),
+            )?;
+        }
         Ok(Self {
             source,
             executor,
@@ -1347,6 +1361,26 @@ impl Qwen38 {
         math::rope_heads(&mut w.key, hd, &w.cos, &w.sin)?;
         keys.extend_from_slice(&w.key);
         values.extend_from_slice(&w.value);
+        if self.architecture.sparse_flash_attention && layer.indexer.is_some() {
+            crate::sparse_attention::attention(
+                &w.query,
+                keys,
+                values,
+                &w.cells,
+                crate::sparse_attention::Shape {
+                    heads: c.head_count,
+                    kv_heads: c.head_count_kv,
+                    width: hd,
+                },
+                &mut w.attn,
+            )?;
+            for head in 0..c.head_count {
+                for j in 0..hd {
+                    w.attn[head * hd + j] *= sigmoid(w.qg[head * hd * 2 + hd + j]);
+                }
+            }
+            return self.mv(&layer.output, &w.attn, &mut w.update);
+        }
         w.scores.resize(w.cells.len(), 0.);
         w.attn.fill(0.);
         for head in 0..c.head_count {
@@ -1530,6 +1564,46 @@ impl Qwen38 {
                 state.truncate_attention();
                 Err(e)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sparse_attention_cpu_tests {
+    use super::*;
+    use crate::model::CpuMatvec;
+
+    #[test]
+    fn sparse_attention_full_cpu_trajectory_and_reset_match_reference() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen38.gguf");
+        let source = Arc::new(Gguf::open(&fixture).unwrap());
+        let mut reference = Qwen38::load(Arc::clone(&source), 32, Arc::new(CpuMatvec)).unwrap();
+        let mut online = Qwen38::load(source, 32, Arc::new(CpuMatvec)).unwrap();
+        reference.architecture.sparse_flash_attention = false;
+        online.architecture.sparse_flash_attention = true;
+        let mut reference_state = reference.new_state();
+        let mut online_state = online.new_state();
+        let mut expected = Step::default();
+        let mut actual = Step::default();
+        let tokens = [
+            2, 19, 77, 5, 3, 11, 71, 8, 99, 101, 12, 13, 7, 17, 23, 1, 9, 22, 15, 6,
+        ];
+        assert!(online.architecture.indexer_token_budget < tokens.len());
+        for _ in 0..2 {
+            for &token in &tokens {
+                reference.step(&mut reference_state, token, true, true, &mut expected).unwrap();
+                online.step(&mut online_state, token, true, true, &mut actual).unwrap();
+                for (&actual, &expected) in actual.logits.iter().chain(&actual.hidden)
+                    .zip(expected.logits.iter().chain(&expected.hidden))
+                {
+                    assert!((actual - expected).abs() <= 3e-5 + 5e-5 * expected.abs(),
+                        "token={token}: {actual} != {expected}");
+                }
+            }
+            assert!(online_state.work.scores.is_empty());
+            reference_state.reset();
+            online_state.reset();
         }
     }
 }

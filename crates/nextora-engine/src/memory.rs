@@ -31,6 +31,17 @@ pub fn plan_with_kv(source: &Gguf, context: usize, slots: usize, host_state: boo
         available_memory()?, precision, placement, ram_cap_mib)
 }
 
+/// Geometry against the manager's configured allowance. Current RAM occupancy
+/// is checked when an admitted load starts, after idle-model eviction can run.
+pub(crate) fn plan_for_managed_residency(source: &Gguf, context: usize, slots: usize,
+    host_state: bool, margin_mib: usize, planning_budget: u64) -> Result<HostMemoryPlan> {
+    let allowance = (margin_mib as u64).checked_mul(1024 * 1024)
+        .and_then(|margin| planning_budget.checked_add(margin))
+        .context("managed host planning allowance overflow")?;
+    plan_available_kv(source, context, slots, host_state, Some(0), margin_mib,
+        allowance, KvPrecision::F32, KvPlacement::Gpu, None)
+}
+
 // Existing CPU geometry remains independently testable without hardware/RAM allocation.
 #[cfg(test)]
 fn plan_available(source: &Gguf, context: usize, slots: usize, host_state: bool,
@@ -368,6 +379,28 @@ mod tests {
             );
         }
         g
+    }
+
+    #[test]
+    fn minicpm5_shared_experts_and_attention_gate_stay_in_dense_reserve() {
+        let mut g = source("minicpm5_moe");
+        let mut dense = 0;
+        for layer in 0..2 {
+            for kind in ["gate", "up", "down"] {
+                tensor(&mut g, &format!("blk.{layer}.ffn_{kind}_exps.weight"), &[2048,1280,64], QuantType::BF16);
+                dense += tensor(&mut g, &format!("blk.{layer}.ffn_{kind}_shexp.weight"), &[2048,2560], QuantType::BF16);
+            }
+            dense += tensor(&mut g, &format!("blk.{layer}.attn_gate.weight"), &[2048,512], QuantType::BF16);
+            for kind in ["k", "v"] {
+                dense += tensor(&mut g, &format!("blk.{layer}.attn_{kind}.weight"), &[2048,512], QuantType::BF16);
+            }
+        }
+        let plan = plan_available(&g, 8192, 2, true, Some(0), 1024, 8*GIB).unwrap();
+        assert_eq!(plan.routed_expert_payload_bytes, 1920*MIB);
+        assert_eq!(plan.dense_page_allowance_bytes, dense);
+        assert_eq!(dense, 72*MIB);
+        assert_eq!(plan.state_reserve_bytes, 384*MIB);
+        assert_eq!(plan.expert_cache_capacity_bytes, 0);
     }
     fn recurrent_metadata(g: &mut Gguf) {
         for (suffix, n) in [

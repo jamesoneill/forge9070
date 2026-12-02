@@ -32,13 +32,13 @@ From the repository root, the native baseline is:
 ```bash
 cargo build --release --locked -p nextora-engine -p nextora-cli
 cargo test --locked -p nextora-engine --lib --bins
-python3 scripts/validate-nextora-engine.py \
-  --binary target/release/nextora-engine --frontend target/release/nextora-cli \
+python3 scripts/validate-nextora.py \
+  --binary target/release/nextora --frontend target/release/nextora-cli \
   --output artifacts/nextora-engine-cli-local.json
 python3 scripts/validate-native-api.py \
-  --binary target/release/nextora-engine --output artifacts/native-api-local.json
+  --binary target/release/nextora --output artifacts/native-api-local.json
 python3 scripts/validate-native-ui.py \
-  --binary target/release/nextora-engine --output artifacts/native-ui-local.json
+  --binary target/release/nextora --output artifacts/native-ui-local.json
 ```
 
 On Windows use `python` and append `.exe` to binary paths. For browser and GPU checks, follow [VALIDATION.md](VALIDATION.md) and

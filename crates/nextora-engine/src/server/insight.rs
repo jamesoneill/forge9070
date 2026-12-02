@@ -141,7 +141,7 @@ pub(super) fn live(server: &Server) -> Value {
     let runtime = model.as_ref().map(|m| m.model.report());
     let gpu = runtime.as_ref().map(|r| &r["execution"]["memory"]);
     let cache = runtime.as_ref().map(|r| &r["expert_cache"]);
-    let memory = json!({
+    let mut memory = json!({
         "mapped_model_file_bytes": runtime.as_ref().and_then(|r| r["mapped_weight_bytes"].as_u64()),
         "gpu_allocation_budget_bytes": gpu.and_then(|m|m["allocation_budget_bytes"].as_u64()),
         "gpu_live_owned_allocation_bytes": gpu.and_then(|m|m["live_allocation_bytes"].as_u64()),
@@ -165,12 +165,27 @@ pub(super) fn live(server: &Server) -> Value {
         "gpu_allocation_scope": "Nextora-owned allocations and budget, not total device VRAM, free VRAM, or utilization",
         "model_file_scope": "mapped file bytes; not resident VRAM or RAM",
     });
+    let router = server.router.as_ref().map(|r| r.snapshot());
+    if let Some(router) = &router {
+        let resources = &router["memory"];
+        let device = &resources["shared_device"];
+        memory["router_host_reserved_bytes"] = resources["host_reserved_bytes"].clone();
+        memory["router_host_budget_bytes"] = resources["host_budget_bytes"].clone();
+        memory["gpu_allocation_budget_bytes"] = resources["device_budget_bytes"].clone();
+        memory["gpu_live_owned_allocation_bytes"] = device["live_allocation_bytes"].clone();
+        memory["gpu_high_water_owned_allocation_bytes"] = device["high_water_allocation_bytes"].clone();
+        memory["gpu_uploaded_bytes_cumulative"] = device["uploaded_bytes"].clone();
+        memory["gpu_readback_bytes_cumulative"] = device["readback_bytes"].clone();
+        memory["router_device_reserved_bytes"] = resources["device_reserved_bytes"].clone();
+        memory["router_host_scope"] = json!("aggregate planned allowances; not process RSS");
+    }
     let advice = crate::insight::live_recommendations(&host, &admission, &memory, &telemetry,
         runtime.as_ref().and_then(|r|r["execution"]["backend"].as_str()));
     json!({
         "schema":"nextora.insight.live.v1",
         "host":host,
-        "model_loaded":model.is_some(),
+        "model_loaded":model.is_some() || router.as_ref().is_some_and(|r|r["resident_models"].as_u64().unwrap_or(0)>0),
+        "router":router.as_ref().map(|r|json!({"resident_models":r["resident_models"],"loading":r["loading"],"waiters":r["waiters"]})),
         "backend":runtime.as_ref().and_then(|r|r["execution"]["backend"].as_str()),
         "admission":admission,
         "memory":memory,

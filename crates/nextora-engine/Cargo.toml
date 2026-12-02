@@ -8,6 +8,12 @@ description = "Nextora native Rust CPU and Vulkan inference engine"
 license = "MIT"
 publish = false
 
+[features]
+experimental-minicpm5 = []
+experimental-sparse-attention = []
+experimental-speculative = []
+experimental-dspark = ["experimental-speculative"]
+
 [dependencies]
 sha2 = "0.10"
 anyhow = "1"

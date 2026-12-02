@@ -10,7 +10,8 @@
 //! normalization vectors are expanded at load. Each request owns its KV state and
 //! reusable scratch buffers. Qwen3.8 text execution is implemented in qwen38.rs.
 //! An explicit executor may accelerate matrix projections; sequence/nonlinear
-//! operations here remain on the host. Speculative decoding is not implemented.
+//! operations here remain on the host. Ordinary attention models expose bounded
+//! verification and KV rollback for experimental greedy speculative decoding.
 
 use crate::gguf::{Gguf, Tensor, Value};
 use crate::math;
@@ -20,6 +21,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+#[cfg(test)]
+#[path = "target_tap_tests.rs"]
+pub(crate) mod target_tap_tests;
 
 /// Matrix projection boundary used by the CPU and explicit hybrid Vulkan paths.
 /// Implementations may retain immutable tensors using Tensor::cache_key().
@@ -125,7 +130,17 @@ enum FeedForward {
         gate: String,
         up: String,
         down: String,
+        selection_bias: Option<Vec<f32>>,
+        shared: Option<SharedExpert>,
     },
+}
+
+#[derive(Debug)]
+struct SharedExpert {
+    gate: String,
+    up: String,
+    down: String,
+    width: usize,
 }
 
 #[derive(Debug)]
@@ -138,6 +153,7 @@ struct Layer {
     key: String,
     value: String,
     attention_output: String,
+    attention_gate: Option<String>,
     feed_forward: FeedForward,
 }
 
@@ -171,6 +187,7 @@ struct Scratch {
     key: Vec<f32>,
     value: Vec<f32>,
     attention: Vec<f32>,
+    attention_gate: Vec<f32>,
     projected: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -197,6 +214,7 @@ impl Scratch {
             key: vec![0.0; c.head_count_kv * c.head_dim],
             value: vec![0.0; c.head_count_kv * c.head_dim],
             attention: vec![0.0; c.head_count * c.head_dim],
+            attention_gate: if c.architecture == "minicpm5_moe" { vec![0.0; c.head_count * c.head_dim] } else { Vec::new() },
             projected: vec![0.0; c.embedding_length],
             gate: vec![0.0; ffn],
             up: vec![0.0; ffn],
@@ -276,6 +294,36 @@ pub struct Step {
     pub logits: Vec<f32>,
     /// Final RMS-normalized residual used as the input to the language-model head.
     pub hidden: Vec<f32>,
+}
+
+/// A target output and its requested post-block residuals. Taps are concatenated
+/// in the caller's strictly increasing layer order, before final RMS normalization.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TappedStep {
+    pub output: Step,
+    pub taps: Vec<f32>,
+}
+
+pub(crate) fn target_tap_width(config: &Config, layers: &[usize]) -> Result<usize> {
+    ensure!(config.architecture == "qwen3", "DSpark target taps require dense ordinary Qwen3");
+    ensure!(
+        !layers.is_empty() && layers.len() <= 16
+            && layers.iter().all(|&i| i < config.block_count)
+            && layers.windows(2).all(|ids| ids[0] < ids[1]),
+        "target tap layers must be strictly increasing valid block indices (maximum 16)"
+    );
+    layers.len().checked_mul(config.embedding_length).context("target tap width overflow")
+}
+
+pub(crate) fn target_tap_block_bytes(
+    config: &Config, tokens: usize, layers: &[usize], project_output: bool,
+) -> Result<usize> {
+    let taps = target_tap_width(config, layers)?;
+    let embedding = taps.checked_add(if project_output { config.embedding_length } else { 0 })
+        .context("target tap output width overflow")?;
+    crate::speculative::check_block_size(
+        tokens, if project_output { config.vocab_size } else { 0 }, embedding,
+    )
 }
 
 fn integer(g: &Gguf, key: &str) -> Result<usize> {
@@ -398,6 +446,7 @@ fn norm_vector(g: &Gguf, used: &mut BTreeSet<String>, name: String, n: usize) ->
 fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
     // Architecture acceptance does not imply arbitrary combinations of features.
     // Reject variants explicitly, before any state is allocated or token decoded.
+    let minicpm = arch == "minicpm5_moe";
     for suffix in [
         "nextn_predict_layers",
         "leading_dense_block_count",
@@ -421,7 +470,14 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
         "ssm.conv_kernel",
         "full_attention_interval",
     ] {
+        if minicpm && matches!(suffix, "leading_dense_block_count" | "expert_shared_count") { continue; }
         let key = format!("{arch}.{suffix}");
+        // The generic upstream converter writes one group even for ordinary
+        // ungrouped MiniCPM5 routing. Values above one require a different router.
+        if minicpm && matches!(suffix, "expert_group_count" | "expert_group_used_count") {
+            ensure!(optional_integer(g, &key, 0)? <= 1, "grouped MiniCPM5 routing is unsupported: {key}");
+            continue;
+        }
         ensure!(
             optional_integer(g, &key, 0)? == 0,
             "independent Forge CPU engine does not support {key}; use the explicit reference engine for this variant"
@@ -454,10 +510,12 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
             "independent Forge CPU engine does not support custom {suffix}"
         );
     }
+    let logit_scale = optional_float(g, &format!("{arch}.logit_scale"), 1.0)?;
+    ensure!(logit_scale == 0.0 || logit_scale == 1.0, "custom language-model logit scale is unsupported");
     let router_function = optional_integer(g, &format!("{arch}.expert_gating_func"), 0)?;
     ensure!(
-        router_function <= 1,
-        "independent Forge CPU engine supports softmax expert routing only"
+        if minicpm { matches!(router_function, 0 | 2) } else { router_function <= 1 },
+        "unsupported expert routing function for {arch}"
     );
     ensure!(
         optional_bool(g, &format!("{arch}.attention.causal"), true)?,
@@ -527,8 +585,10 @@ impl Model {
                 owner: Arc::new(()),
             });
         }
+        let minicpm = architecture == "minicpm5_moe";
+        ensure!(!minicpm || cfg!(feature = "experimental-minicpm5"), "MiniCPM5 requires an experimental-minicpm5 build; real-model validation is pending");
         ensure!(
-            matches!(architecture.as_str(), "qwen3" | "qwen3moe"),
+            minicpm || matches!(architecture.as_str(), "qwen3" | "qwen3moe"),
             "independent Forge model does not support architecture {architecture:?}; supported: qwen3, qwen3moe, qwen35, qwen4exp"
         );
         reject_unsupported_features(&source, &architecture)?;
@@ -603,18 +663,24 @@ impl Model {
                 "tokenizer vocabulary and embedding rows disagree"
             );
         }
-        let is_moe = architecture == "qwen3moe";
+        let is_moe = architecture == "qwen3moe" || minicpm;
         let expert_count = optional_integer(&source, &key("expert_count"), 0)?;
         let experts_per_token = optional_integer(&source, &key("expert_used_count"), 0)?;
         let expert_feed_forward_length =
             optional_integer(&source, &key("expert_feed_forward_length"), 0)?;
         let feed_forward_length = optional_integer(&source, &key("feed_forward_length"), 0)?;
+        let leading_dense = if minicpm { integer(&source, &key("leading_dense_block_count"))? } else { 0 };
+        let shared_count = if minicpm { integer(&source, &key("expert_shared_count"))? } else { 0 };
+        ensure!(!minicpm || leading_dense < block_count, "MiniCPM5 requires at least one routed layer");
+        ensure!(leading_dense == 0 || (1..=1_048_576).contains(&feed_forward_length), "invalid leading dense FFN width");
+        let shared_width = checked_width(shared_count, expert_feed_forward_length, "shared expert")?;
+        ensure!(!minicpm || optional_float(&source, &key("expert_weights_norm_eps"), 0.0)? == 0.0, "custom expert normalization epsilon unsupported");
         if is_moe {
             ensure!(
                 (1..=65536).contains(&expert_count)
                     && experts_per_token > 0
                     && experts_per_token <= expert_count,
-                "qwen3moe requires a positive expert count and 1..=expert_count selected experts"
+                "MoE requires a positive expert count and 1..=expert_count selected experts"
             );
             ensure!(
                 (1..=1_048_576).contains(&expert_feed_forward_length),
@@ -629,6 +695,11 @@ impl Model {
                 (1..=1_048_576).contains(&feed_forward_length),
                 "invalid dense feed-forward width"
             );
+        }
+        if minicpm {
+            for suffix in ["expert_weights_norm", "expert_weights_scale"] {
+                ensure!(source.meta.contains_key(&key(suffix)), "MiniCPM5 requires {}", key(suffix));
+            }
         }
         let normalize_expert_weights = optional_bool(&source, &key("expert_weights_norm"), true)?;
         let stored_scale = optional_float(&source, &key("expert_weights_scale"), 0.0)?;
@@ -696,8 +767,13 @@ impl Model {
             let name = |suffix: &str| format!("blk.{layer}.{suffix}.weight");
             let attention_norm =
                 norm_vector(&source, &mut used, name("attn_norm"), embedding_length)?;
-            let query_norm = norm_vector(&source, &mut used, name("attn_q_norm"), head_dim)?;
-            let key_norm = norm_vector(&source, &mut used, name("attn_k_norm"), head_dim)?;
+            let (query_norm, key_norm) = if minicpm { (Vec::new(), Vec::new()) } else {
+                (norm_vector(&source, &mut used, name("attn_q_norm"), head_dim)?,
+                 norm_vector(&source, &mut used, name("attn_k_norm"), head_dim)?)
+            };
+            let attention_gate = if minicpm {
+                Some(check_shape(&source, &mut used, name("attn_gate"), &[embedding_length, query_width])?)
+            } else { None };
             let feed_forward_norm =
                 norm_vector(&source, &mut used, name("ffn_norm"), embedding_length)?;
             let query = check_shape(
@@ -724,8 +800,19 @@ impl Model {
                 name("attn_output"),
                 &[query_width, embedding_length],
             )?;
-            let feed_forward = if is_moe {
+            let feed_forward = if is_moe && layer >= leading_dense {
+                let selection_bias = if minicpm {
+                    Some(norm_vector(&source, &mut used, format!("blk.{layer}.exp_probs_b.bias"), expert_count)?)
+                } else { None };
+                let shared = if shared_width > 0 { Some(SharedExpert {
+                    gate: check_shape(&source, &mut used, name("ffn_gate_shexp"), &[embedding_length, shared_width])?,
+                    up: check_shape(&source, &mut used, name("ffn_up_shexp"), &[embedding_length, shared_width])?,
+                    down: check_shape(&source, &mut used, name("ffn_down_shexp"), &[shared_width, embedding_length])?,
+                    width: shared_width,
+                }) } else { None };
                 FeedForward::Moe {
+                    selection_bias,
+                    shared,
                     router: check_shape(
                         &source,
                         &mut used,
@@ -782,6 +869,7 @@ impl Model {
                 key,
                 value,
                 attention_output,
+                attention_gate,
                 feed_forward,
             });
         }
@@ -892,6 +980,65 @@ impl Model {
         result
     }
 
+    /// Truncate ordinary initialized KV state to an already executed prefix.
+    pub(crate) fn rewind_speculative(&self, sequence: &mut Sequence, position: usize) -> Result<()> {
+        ensure!(Arc::ptr_eq(&self.owner, &sequence.owner), "sequence belongs to a different loaded model");
+        ensure!(matches!(self.config.architecture.as_str(), "qwen3" | "qwen3moe"), "speculative KV rollback supports ordinary Qwen3 and Qwen3 MoE");
+        ensure!(position <= sequence.position, "speculative rollback cannot advance the sequence");
+        sequence.rewind(position); Ok(())
+    }
+
+    /// Serial reference: each row is the output after its corresponding token.
+    pub(crate) fn verify_tokens(&self, sequence: &mut Sequence, tokens: &[u32], outputs: &mut Vec<Step>) -> Result<()> {
+        ensure!(matches!(self.config.architecture.as_str(), "qwen3" | "qwen3moe"), "speculative verification supports ordinary Qwen3 and Qwen3 MoE");
+        crate::speculative::check_block_size(tokens.len(), self.vocab_size(), self.config.embedding_length)?;
+        self.validate_tokens(sequence, tokens)?;
+        let start = sequence.position; outputs.resize_with(tokens.len(), Step::default);
+        for (&token, output) in tokens.iter().zip(outputs.iter_mut()) {
+            if let Err(error) = self.step_into(sequence, token, output) {
+                sequence.rewind(start); outputs.clear(); return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return post-block residuals before final normalization. Intermediate
+    /// DSpark tap i matches upstream hidden_states[i+1]; the DSpark loader
+    /// separately rejects final-block taps, whose upstream tuple is normalized.
+    /// Prompt ingestion can omit the output head.
+    pub(crate) fn step_with_taps(&self, sequence: &mut Sequence, token: u32, layers: &[usize],
+        project_output: bool, admit_experts: bool, out: &mut Step, taps: &mut Vec<f32>) -> Result<()> {
+        target_tap_block_bytes(&self.config, 1, layers, project_output)?;
+        self.validate_tokens(sequence, &[token])?;
+        let width = target_tap_width(&self.config, layers)?;
+        taps.clear(); taps.try_reserve_exact(width).context("allocate target tap row")?;
+        let start = sequence.position;
+        let result = self.forward_token_with_taps(sequence, token, admit_experts, layers, taps)
+            .and_then(|()| if project_output { self.project(sequence, out) } else { Ok(()) });
+        if result.is_err() { sequence.rewind(start); taps.clear(); } result
+    }
+
+    /// Serial target reference for the same bounded row layout as the GPU block.
+    pub(crate) fn verify_tokens_with_taps(
+        &self, sequence: &mut Sequence, tokens: &[u32], layers: &[usize],
+        outputs: &mut Vec<TappedStep>,
+    ) -> Result<()> {
+        target_tap_block_bytes(&self.config, tokens.len(), layers, true)?;
+        self.validate_tokens(sequence, tokens)?;
+        let start = sequence.position;
+        outputs.resize_with(tokens.len(), TappedStep::default);
+        for (&token, row) in tokens.iter().zip(outputs.iter_mut()) {
+            if let Err(error) = self.step_with_taps(
+                sequence, token, layers, true, true, &mut row.output, &mut row.taps,
+            ) {
+                sequence.rewind(start);
+                outputs.clear();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Process a prompt without projecting every intermediate token to the full
     /// vocabulary. All token IDs and the complete context budget are checked first.
     pub fn prefill(&self, sequence: &mut Sequence, tokens: &[u32]) -> Result<Step> {
@@ -960,6 +1107,10 @@ impl Model {
         token: u32,
         admit_experts: bool,
     ) -> Result<()> {
+        self.forward_token_with_taps(sequence, token, admit_experts, &[], &mut Vec::new())
+    }
+    fn forward_token_with_taps(&self, sequence: &mut Sequence, token: u32, admit_experts: bool,
+        tap_layers: &[usize], taps: &mut Vec<f32>) -> Result<()> {
         let c = &self.config;
         // Reserve only the next initialized row; an oversized requested context
         // does not eagerly allocate every possible request's entire KV capacity.
@@ -982,7 +1133,7 @@ impl Model {
             &mut s.rope_cos,
             &mut s.rope_sin,
         )?;
-        for (layer, kv) in self.layers.iter().zip(sequence.layers.iter_mut()) {
+        for (index, (layer, kv)) in self.layers.iter().zip(sequence.layers.iter_mut()).enumerate() {
             math::rms_norm(
                 &s.residual,
                 &layer.attention_norm,
@@ -1001,8 +1152,10 @@ impl Model {
                 &s.normalized,
                 &mut s.value,
             )?;
-            math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
-            math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
+            if layer.attention_gate.is_none() {
+                math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
+                math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
+            }
             math::rope_heads(&mut s.query, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             kv.keys.extend_from_slice(&s.key);
@@ -1018,6 +1171,13 @@ impl Model {
                 &mut s.attention_scores,
                 &mut s.attention,
             )?;
+            if let Some(gate) = &layer.attention_gate {
+                self.executor.matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.attention_gate)?;
+                for (value, logit) in s.attention.iter_mut().zip(&s.attention_gate) {
+                    *value *= crate::minicpm5::sigmoid(*logit);
+                }
+                math::finite(&s.attention, "gated attention")?;
+            }
             self.executor.matvec(
                 &self.source.tensor(&layer.attention_output)?,
                 &s.attention,
@@ -1032,6 +1192,8 @@ impl Model {
             )?;
             match &layer.feed_forward {
                 FeedForward::Dense { gate, up, down } => {
+                    s.gate.resize(c.feed_forward_length, 0.0);
+                    s.up.resize(c.feed_forward_length, 0.0);
                     self.executor
                         .matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.gate)?;
                     self.executor
@@ -1045,20 +1207,25 @@ impl Model {
                     gate,
                     up,
                     down,
+                    selection_bias,
+                    shared,
                 } => {
+                    s.gate.resize(c.expert_feed_forward_length, 0.0);
+                    s.up.resize(c.expert_feed_forward_length, 0.0);
                     self.executor.matvec(
                         &self.source.tensor(router)?,
                         &s.normalized,
                         &mut s.router,
                     )?;
-                    math::route_experts(
-                        &s.router,
-                        c.experts_per_token,
-                        c.normalize_expert_weights,
-                        c.expert_weights_scale,
-                        &mut s.selected,
-                        &mut s.router_probabilities,
-                    )?;
+                    if let Some(bias) = selection_bias {
+                        crate::minicpm5::route(&s.router, bias, c.experts_per_token,
+                            c.normalize_expert_weights, c.expert_weights_scale,
+                            &mut s.selected, &mut s.router_probabilities)?;
+                    } else {
+                        math::route_experts(&s.router, c.experts_per_token,
+                            c.normalize_expert_weights, c.expert_weights_scale,
+                            &mut s.selected, &mut s.router_probabilities)?;
+                    }
 
                     // Retain every host lease through the batched upload/submission.
                     let mut leases = Vec::with_capacity(s.selected.len());
@@ -1078,9 +1245,19 @@ impl Model {
                         expert_output: &mut s.expert_output,
                         output: &mut s.projected,
                     }, admit_experts)?;
+                    if let Some(shared) = shared {
+                        s.gate.resize(shared.width, 0.0);
+                        s.up.resize(shared.width, 0.0);
+                        self.executor.matvec(&self.source.tensor(&shared.gate)?, &s.normalized, &mut s.gate)?;
+                        self.executor.matvec(&self.source.tensor(&shared.up)?, &s.normalized, &mut s.up)?;
+                        math::swiglu(&mut s.gate, &s.up)?;
+                        self.executor.matvec(&self.source.tensor(&shared.down)?, &s.gate, &mut s.expert_output)?;
+                        math::residual_add(&mut s.projected, &s.expert_output)?;
+                    }
                 }
             }
             math::residual_add(&mut s.residual, &s.projected)?;
+            if !tap_layers.is_empty() && tap_layers.binary_search(&index).is_ok() { taps.extend_from_slice(&s.residual); }
         }
         sequence.position += 1;
         Ok(())
@@ -1448,5 +1625,135 @@ mod tests {
         assert!(m.prefill(&mut state, &[8, 9, 10]).is_err());
         assert_eq!(state.position(), 1);
         assert_eq!(state.kv(0).unwrap().0, prefix);
+    }
+}
+
+#[cfg(test)]
+mod minicpm5_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-minicpm5.gguf")
+    }
+    fn source() -> Gguf { Gguf::open(path()).unwrap() }
+    #[test]
+    fn minicpm5_headers_tokenizer_and_feature_gate() {
+        let g = source();
+        let bytes = std::fs::read(path()).unwrap();
+        let header = crate::gguf::RemoteHeader::parse("tiny-minicpm5.gguf",
+            &bytes[..g.data_offset], bytes.len() as u64).unwrap();
+        let remote = Arc::new(Gguf::from_remote_headers(vec![header]).unwrap());
+        if cfg!(feature = "experimental-minicpm5") {
+            assert_eq!(validate_hub_header(remote).unwrap(), ("minicpm5_moe".into(), 16));
+            let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+            assert_eq!(tokenizer.pre_tokenizer(), "minicpm5");
+            assert!(tokenizer.is_eos(256) && tokenizer.is_eos(259));
+            assert_eq!(tokenizer.decode(&tokenizer.encode("abc 1234</s>").unwrap()).unwrap(), "abc 1234</s>");
+        } else {
+            assert!(Model::load(Arc::new(g), 16).unwrap_err().to_string().contains("experimental-minicpm5"));
+            assert!(validate_hub_header(remote).unwrap_err().to_string().contains("experimental-minicpm5"));
+        }
+    }
+    #[cfg(feature = "experimental-minicpm5")]
+    fn close(actual: &[f32], expected: &serde_json::Value) {
+        let expected: Vec<f32> = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(a.is_finite() && (a-e).abs() <= 3e-5 + e.abs()*2e-5, "element {i}: {a} != {e}");
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_full_model_matches_independent_dense_gated_routed_shared_equations() {
+        let golden: serde_json::Value = serde_json::from_slice(&std::fs::read(path().with_extension("reference.json")).unwrap()).unwrap();
+        let prompt: Vec<u32> = serde_json::from_value(golden["prompt"].clone()).unwrap();
+        for (normalize, key) in [(true, "normalized"), (false, "unnormalized")] {
+            let mut g = source();
+            g.meta.insert("minicpm5_moe.expert_weights_norm".into(), Value::Bool(normalize));
+            let model = Model::load(Arc::new(g), 16).unwrap();
+            assert_eq!(model.config.head_count, 4);
+            assert_eq!(model.config.head_count_kv, 2);
+            assert_eq!(model.config.embedding_length, 8);
+            assert!(model.layers.iter().all(|layer| layer.query_norm.is_empty() && layer.key_norm.is_empty()));
+            let mut state = model.new_sequence();
+            let mut last = Step::default();
+            for (i, &token) in prompt.iter().enumerate() {
+                model.step_into(&mut state, token, &mut last).unwrap();
+                close(&last.hidden, &golden[key]["steps"][i]["hidden"]);
+                close(&last.logits, &golden[key]["steps"][i]["logits"]);
+            }
+            for layer in 0..3 {
+                let (keys, values) = state.kv(layer).unwrap();
+                close(keys, &golden[key]["keys"][layer]);
+                close(values, &golden[key]["values"][layer]);
+            }
+            let mut prefill = model.new_sequence();
+            assert_eq!(model.prefill(&mut prefill, &prompt).unwrap().logits, last.logits);
+            for layer in 0..3 { assert_eq!(state.kv(layer), prefill.kv(layer)); }
+            state.reset();
+            assert_eq!(state.position(), 0);
+            assert_eq!(model.prefill(&mut state, &prompt).unwrap().logits, last.logits);
+        }
+        for value in golden["omission_max_logit_error"].as_object().unwrap().values() {
+            assert!(value.as_f64().unwrap() > 1e-3);
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_unsupported_variants_and_missing_semantics_are_rejected() {
+        for (suffix, value) in [
+            ("expert_group_count", Value::U32(2)),
+            ("expert_group_used_count", Value::U32(2)),
+            ("expert_gating_func", Value::U32(1)),
+            ("leading_dense_block_count", Value::U32(3)),
+            ("expert_shared_count", Value::U32(3)),
+            ("expert_weights_norm_eps", Value::F32(1e-3)),
+            ("logit_scale", Value::F32(2.0)),
+            ("attention.value_length", Value::U32(8)),
+            ("attention.q_lora_rank", Value::U32(4)),
+        ] {
+            let mut g = source();
+            g.meta.insert(format!("minicpm5_moe.{suffix}"), value);
+            assert!(Model::load(Arc::new(g), 16).is_err(), "{suffix}");
+        }
+        for suffix in ["expert_weights_norm", "expert_weights_scale"] {
+            let mut g = source();
+            g.meta.remove(&format!("minicpm5_moe.{suffix}"));
+            assert!(Model::load(Arc::new(g), 16).is_err());
+        }
+        for tensor in ["blk.0.attn_gate.weight", "blk.1.exp_probs_b.bias", "blk.1.ffn_down_shexp.weight"] {
+            let mut g = source(); g.tensors.remove(tensor);
+            assert!(Model::load(Arc::new(g), 16).is_err(), "{tensor}");
+        }
+    }
+    #[test]
+    #[cfg(feature = "experimental-minicpm5")]
+    fn minicpm5_failed_shared_projection_rolls_back_all_cache_layers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[derive(Debug)]
+        struct Failing { key: crate::gguf::TensorKey, armed: Arc<AtomicBool> }
+        impl MatvecExecutor for Failing {
+            fn matvec(&self, tensor: &Tensor<'_>, input: &[f32], output: &mut [f32]) -> Result<()> {
+                ensure!(!(self.armed.load(Ordering::Relaxed) && tensor.cache_key() == self.key), "injected shared projection failure");
+                tensor.matvec_into(input, output)
+            }
+            fn name(&self) -> &'static str { "test" }
+        }
+        let g = Arc::new(source());
+        let armed = Arc::new(AtomicBool::new(false));
+        let executor = Arc::new(Failing { key: g.tensor("blk.1.ffn_down_shexp.weight").unwrap().cache_key(), armed: Arc::clone(&armed) });
+        let model = Model::load_with_executor(g, 16, executor).unwrap();
+        let mut state = model.new_sequence();
+        model.step(&mut state, 65).unwrap();
+        let saved: Vec<_> = (0..3).map(|i| { let (k,v)=state.kv(i).unwrap(); (k.to_vec(),v.to_vec()) }).collect();
+        armed.store(true, Ordering::Relaxed);
+        assert!(model.step(&mut state, 66).is_err());
+        assert!(model.prefill(&mut state, &[66, 90]).is_err());
+        assert_eq!(state.position(), 1);
+        for (i,(k,v)) in saved.iter().enumerate() { assert_eq!(state.kv(i).unwrap(), (k.as_slice(),v.as_slice())); }
+        armed.store(false, Ordering::Relaxed);
+        let actual = model.step(&mut state, 66).unwrap();
+        let mut fresh = model.new_sequence();
+        assert_eq!(actual.logits, model.prefill(&mut fresh, &[65,66]).unwrap().logits);
     }
 }
