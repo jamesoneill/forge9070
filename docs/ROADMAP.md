@@ -14,6 +14,23 @@ not a delivery schedule or hardware support guarantee.
 | 4 | Compare one to four active sequences | Aggregate throughput, per-request latency, memory use and queue behavior under cancellation |
 | 5 | Evaluate long contexts and community variants | Explicit context/quantization budgets, correctness checks and failure-recovery results |
 
+## Model/task routing and shared residency
+
+The optional native router now supports registered dense Qwen3 CPU/Vulkan models,
+Qwen3 MoE CPU models, and feature-enabled MiniCPM5 CPU models. It loads models on
+demand, shares bounded reservations, protects active/waiting requests from
+eviction, and keeps tokenizer/context/cache state within the owning model.
+Aliases account for explicit output limits, available request slots and load
+failure cooldowns. A read-only route-preview endpoint explains selection without
+loading or reserving a model. The browser registry has model/alias search,
+residency filters, paging, and direct chat/preload/unload controls.
+
+These are deterministic scheduling and compatibility rules. Learned task
+classification, benchmark/quality-aware selection and independent pretrained
+routing-accuracy evidence remain follow-up work in issue #22. See the
+[router guide](MODEL-ROUTER.md) for the compatibility matrix and validation
+commands. Target-hardware acceptance remains separate from synthetic checks.
+
 ## Performance investigations
 
 - Profile real checkpoint execution before selecting further kernel work.

@@ -1,5 +1,27 @@
 # Nextora validation record
 
+## Router policy, managed CPU families and catalogue, 2 December 2026
+
+The router extension adds availability/output-aware aliases, read-only route
+previews, separate waiting-body budgets, managed Qwen3 MoE/feature-enabled
+MiniCPM5 CPU execution, and search/filter/paging for larger registries.
+Local checks passed **264 default and 269 all-feature Rust tests**, the
+**dedicated managed Vulkan gate**, **13 policy checks on each CPU/software
+Vulkan backend**, **13 default and 14 all-feature mixed-family HTTP checks**,
+**25 existing router checks on each backend**, **30 API checks** and **21 CLI
+checks**. Both optimized all-feature executables built without warnings.
+
+Local Chromium could not launch because its executable was missing; zero local
+browser checks are claimed. The final chat-form alias ceiling correction is
+explicitly distinguished from the local compiled input hashes. Hosted CI builds
+the published source and runs the complete desktop/mobile suite; consult the
+PR's exact-head checks for that result.
+
+See the [completion record](docs/validation/router-policy-and-catalogue-2026-12-02.md),
+[structured evidence](docs/validation/router-policy-and-catalogue-2026-12-02.json)
+and [configuration guide](docs/MODEL-ROUTER.md). Synthetic/software-Vulkan
+results do not establish pretrained quality or physical GPU performance.
+
 ## On-demand model routing, 2 December 2026
 
 The optional router now supports registered dense Qwen3 CPU/Vulkan models with

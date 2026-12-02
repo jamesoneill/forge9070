@@ -807,7 +807,10 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }
             }
             let mut routed = if let Some(router) = &server.router {
-                match router.acquire(raw["model"].as_str().unwrap_or(""), stream, deadline, request.body.len()) {
+                let requirements = router::RouteRequirements {
+                    max_output_tokens: crate::protocol::explicit_output_limit(&raw, 1_048_576)?,
+                };
+                match router.acquire(raw["model"].as_str().unwrap_or(""), requirements, stream, deadline, request.body.len()) {
                     Ok(lease) => Some(lease),
                     Err(error) => return router_error(stream, error),
                 }
@@ -962,6 +965,41 @@ fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: 
         return Ok(true);
     }
     if request.method != "POST" { return Ok(false); }
+    if path == "/api/router/resolve" {
+        let operation: Value = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(error) => {
+                json_response(stream, 400, &error_value(&error.to_string()))?;
+                return Ok(true);
+            }
+        };
+        let Some(fields) = operation.as_object() else {
+            json_response(stream, 400, &error_value("route preview must be a JSON object"))?;
+            return Ok(true);
+        };
+        if let Some(field) = fields.keys().find(|field| {
+            !matches!(field.as_str(), "model" | "max_tokens" | "max_completion_tokens")
+        }) {
+            json_response(stream, 400, &error_value(&format!("unsupported route preview parameter: {field}")))?;
+            return Ok(true);
+        }
+        let Some(model) = operation["model"].as_str() else {
+            json_response(stream, 400, &error_value("model must be a registered ID or configured alias"))?;
+            return Ok(true);
+        };
+        let max_output_tokens = match crate::protocol::explicit_output_limit(&operation, 1_048_576) {
+            Ok(value) => value,
+            Err(error) => {
+                json_response(stream, 400, &error_value(&error.to_string()))?;
+                return Ok(true);
+            }
+        };
+        match router.preview(model, router::RouteRequirements { max_output_tokens }) {
+            Ok(value) => json_response(stream, 200, &value)?,
+            Err(error) => router_error(stream, error)?,
+        }
+        return Ok(true);
+    }
     if matches!(path, "/api/config") || path.starts_with("/api/tuning/") || path.starts_with("/api/hub/") {
         json_response(stream, 409, &error_value("router configuration is fixed for this service; edit the router file and restart to change models or runtime settings"))?;
         return Ok(true);

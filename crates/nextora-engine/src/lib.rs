@@ -76,6 +76,15 @@ pub fn capabilities() -> serde_json::Value {
                 "compared_logits":19447808,"bit_exact_to_packed":true,"scope":"specified model, hardware and trajectory only"},
             "other_models_and_hardware":"experimental; numerical equivalence not verified"
         });
+    let mut managed_cpu_architectures = vec!["qwen3", "qwen3moe"];
+    let mut managed_architecture_backends = serde_json::json!({
+        "qwen3": ["cpu", "vulkan"],
+        "qwen3moe": ["cpu"],
+    });
+    if cfg!(feature = "experimental-minicpm5") {
+        managed_cpu_architectures.push("minicpm5_moe");
+        managed_architecture_backends["minicpm5_moe"] = serde_json::json!(["cpu"]);
+    }
     let mut capabilities = serde_json::json!({
         "engine": ENGINE_ID,
         "version": ENGINE_VERSION,
@@ -102,7 +111,19 @@ pub fn capabilities() -> serde_json::Value {
         "startup_without_model": true,
         "settings_persistence": "explicit_json_file",
         "model_discovery": "bounded_read_only_complete_gguf_scan",
-        "model_router": {"enabled_by":"serve --router-config FILE","architectures":["qwen3"],"backends":["cpu","vulkan"],"selection":["exact_id","configured_alias"],"lazy_loading":true,"shared_device_budget":true,"learned_routing":false,"configuration":"immutable_per_service_process"},
+        "model_router": {
+            "enabled_by":"serve --router-config FILE",
+            "architectures":managed_cpu_architectures,
+            "architecture_backends":managed_architecture_backends,
+            "backends":["cpu","vulkan"],
+            "selection":["exact_id","configured_alias"],
+            "alias_policy":"available_ready_then_ready_queue_then_loading_then_cold_configured_order",
+            "explicit_output_limit_filter":true,
+            "route_preview":"POST /api/router/resolve",
+            "independent_waiting_body_budget":true,
+            "lazy_loading":true,"shared_device_budget":true,"learned_routing":false,
+            "configuration":"immutable_per_service_process"
+        },
         "http_architecture_policy": "validated_native_architectures",
         "model_setup": {"separate_native_worker":true,"phases":["verify","fit_memory","benchmark","save_profile","explicit_use","warmup"],"default_goal":"maximum_memory_fit","full_window_speed_verified":false},
         "experimental_direct_experts": direct_experts,

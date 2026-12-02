@@ -1,0 +1,1629 @@
+{
+  "schema": "nextora.validation.router-policy-and-catalogue.v1",
+  "recorded_at_utc": "2026-12-02T18:49:00.981319+00:00",
+  "date_utc": "2026-12-02",
+  "status": "local_native_passed_local_browser_unavailable_hosted_ci_tracked_on_pr",
+  "base_commit": "11975bed142e6d1e3175fa7cd5e896218c8f6aa7",
+  "branch": "feat/router-policy-and-catalogue",
+  "source_identity": "Local execution is identified by the compiled input hashes and binary hashes below; the publication may contain the explicitly listed later UI-only correction. Exact-head hosted results are tracked on the pull request.",
+  "environment": {
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.16",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "CARGO_BUILD_JOBS": "2",
+    "dependencies": "locked and offline",
+    "vulkan": "Mesa 25.0.7 llvmpipe software ICD",
+    "LP_NUM_THREADS": "2"
+  },
+  "compiled_input_sha256": {
+    "Cargo.lock": "754c6d2de7285bf5ceb86970c3904db20cd603fce97e50615a3482dbdc50bf27",
+    "Cargo.toml": "03da25f724558c04397fa133e4f87550b9a9d4fe87ec4a23abed4dc8f25d599b",
+    "crates/nextora-engine/Cargo.toml": "fb06fb0dac97bb50cd4a910d093d62805452696391197a0bb6b0a8020e1556f6",
+    "crates/nextora-engine/GGML-NOTICE.md": "c36e0228489e50569f317b59a496efd1f94ccb0d781f81332a46e5d7999ff051",
+    "crates/nextora-engine/LICENSE-MIT": "f39b6d40877accb953e3b390c7cc33ccca2b6b2841ad49686e6a55ef8832f924",
+    "crates/nextora-engine/examples/tokenizer_parity.rs": "d38f67e13fb63000c992e2ad2ce4b3bcf9877d29cd126ac89eef5234eea58845",
+    "crates/nextora-engine/shaders/compact_kv.glsl": "cf6dbba7f2007a5b92e0f4f68de981e9fbac67cdfadfb2ff8808c2b871ffc00b",
+    "crates/nextora-engine/shaders/expert_words.glsl": "8ebec8627b2553881e4cd222f1216aa00096ce5c835010244db9352afec2f578",
+    "crates/nextora-engine/shaders/fast_dot.glsl": "f385b4cbef859cd8a6850bed435470f77b6ea7a16c6f194f305e2398c4119c94",
+    "crates/nextora-engine/shaders/long_attention.comp": "7958b595d6820baf9607ad070e9e64ed2261462f002b5fc801b13f4a214d0075",
+    "crates/nextora-engine/shaders/ops.comp": "e1c24325f1e1f151acc2f11d031fad46d1f6070fc7f919ad130932f03452388b",
+    "crates/nextora-engine/shaders/quant.glsl": "bd8246f48a5622e4e0296f087dd983c344a6523752c93fd54ca1a3fff93bedf9",
+    "crates/nextora-engine/shaders/quant_tables.glsl": "6592e433f59853b32536974f611edadb8b239be04ea6c5192aeb72a0fe66300f",
+    "crates/nextora-engine/shaders/qwen38_ops.glsl": "841e4ba5a36728c49187695f312342fd4f5206d0fde247b25e44e9265b13e54f",
+    "crates/nextora-engine/shaders/router_f32.comp": "9e6c609f9f0c7ce0e5fdc1f5ba51b9a7e9c35b6a94725a4d21b833303134be89",
+    "crates/nextora-engine/shaders/sparse_attention.comp": "02b01fcc7c0d7b9b60ce828efd63e79767d192cdfdd7024e31ce3c3e87792a51",
+    "crates/nextora-engine/shaders/tiled_scores.comp": "cd921e3e3013772412f995fe06763a4b13de5094e0103526f73ec9d723e875e7",
+    "crates/nextora-engine/src/autotune.rs": "52aa83b4045978296116000a438cf1c9d196d205603afd1119a275ec7c6e38a0",
+    "crates/nextora-engine/src/cli.rs": "84dd130fbc171baadc91b608413c73c51c691bf42363058d00ad34f1c7cb7c30",
+    "crates/nextora-engine/src/dspark.rs": "902384e241e22937a7df03174c0621b0a98499e5f7ec9f247eda12ed77c892c4",
+    "crates/nextora-engine/src/dspark_generation.rs": "53598da247671d3a7beea290c665db36bae847832c120116557ca801fcb665ce",
+    "crates/nextora-engine/src/dspark_gpu_integration_tests.rs": "4ee98bd1b6d50e7ef2a0a2d4d6ecc02669f049db991a94ddd9ddfad9bb1c4de9",
+    "crates/nextora-engine/src/dspark_policy.rs": "c57890ae78dbe9f31f4a7f421771d477e3f44c24a73a41341999f938b6dccead",
+    "crates/nextora-engine/src/dspark_pretrained_tests.rs": "83230afa4e1d2f69767a6f7da17b55dd292e0a58ac6fe8aadf8f66d9c19f3367",
+    "crates/nextora-engine/src/dspark_tests.rs": "243cfc086c513ade19406cd07cd4e34c653848c4b573996475ca738456ef9c15",
+    "crates/nextora-engine/src/expert_cache.rs": "2976c9c4abb216b8d1b66d71cfa1846d219a4eceaa13df72db3cc487614b0336",
+    "crates/nextora-engine/src/expert_io.rs": "a3335f6a6dd3c23d75a1f6b605d8b295bec163ec09550e4cbe2d20d19247c2af",
+    "crates/nextora-engine/src/gguf.rs": "0d0054401e0b4545524951bb263cb3478fc3c8206accd6bd24993d2db1c07fbf",
+    "crates/nextora-engine/src/inkling_plan.rs": "007171d60eb1b9db1c5e733389da742a96a12ccf9e7f0eba85aa3e9dad5c951e",
+    "crates/nextora-engine/src/insight.rs": "326d1ee7bae8f55a896ac23d90e0abb2b97b662e0eec0a753564393e08d2a361",
+    "crates/nextora-engine/src/lib.rs": "475c7f35deba793162f18157c5aee048043efbfd4309df9ed70d97854f6abf28",
+    "crates/nextora-engine/src/main.rs": "097f234f9188c16e758849c9a64b1c1a99ecd54a41faa85d6860a22a9e6cd15b",
+    "crates/nextora-engine/src/math.rs": "13f0bac66751dcb1db08c912052f6c63fff6972175bb0bf72b0645c9facb44f1",
+    "crates/nextora-engine/src/memory.rs": "ae7bd4ff57350186397578dafbe0baa37cd119accb95ae6ee44c39e8185df19c",
+    "crates/nextora-engine/src/minicpm5.rs": "74479eb68c4e3e17326d21850add47026b8413dd9a256b24761498db6ecd74c6",
+    "crates/nextora-engine/src/model.rs": "e868bf43136ecf6f258e0c6d4fab699a139af04668ed52f46658c2b2933c20db",
+    "crates/nextora-engine/src/model_fit.rs": "68aa8b13be9c1050145af0765a39a27d282ac662c5e6f60b82f76a91e2e5b19c",
+    "crates/nextora-engine/src/offline_quant.rs": "b0087accbfb51c276af0e4ae7fe8b824141dfe793998d5720d11931eec9558bc",
+    "crates/nextora-engine/src/performance.rs": "1e8d3aaeef4e44cd7afe2d40184699b2078cdbed4f605f2031de35ba83961a8e",
+    "crates/nextora-engine/src/protocol.rs": "da412bb01fd0d69deaef9ca3149c51c69a73402508762d965defafcec3872366",
+    "crates/nextora-engine/src/quality.rs": "6563ea11b18d100185f2433531b1dd5f4caf96e41c9ca7c9d6c28fdedb6cd8c0",
+    "crates/nextora-engine/src/quant.rs": "ebee2079bc31e890da5815bc8ff2447db237dd952c083e39b8a441ab87b004c0",
+    "crates/nextora-engine/src/quant_budget.rs": "97cabae51bc68230442d3150fb54d65ac65aac69fd569bcd09e7b9d34a4e7455",
+    "crates/nextora-engine/src/quant_tables.rs": "1089620052c1ea0b33379dd0742e14aed4d8bf36cbcc1b928819120e723b700f",
+    "crates/nextora-engine/src/qwen35.rs": "6b60a72c1b9ad3d838c7b19af4b3e28d28aacfb54b22d39ab13dfcb197f49783",
+    "crates/nextora-engine/src/qwen38.rs": "da214ae4ab71f7875bd92b8643e4534eb6d2624d7465bdeee5fffebd9b699e1e",
+    "crates/nextora-engine/src/rope.rs": "6668bab0ec7cda5e0b6429bc9837a99263b60d5a2278208b4d3ac84f9f1e82a7",
+    "crates/nextora-engine/src/runtime.rs": "8441047c1123c58e32716fca5126ddb4461a29a9e10bc0d0c476fd5da13b3680",
+    "crates/nextora-engine/src/runtime_managed.rs": "05792dc7c86bd1f06a0a7db2fcad9eabc1d61d2d3337503b9dc981950e92d38c",
+    "crates/nextora-engine/src/runtime_managed_tests.rs": "21ac25c1d9e5b8e628cbd2727ef041186cdf6e7931e5c9c618acbca0e050f178",
+    "crates/nextora-engine/src/server.rs": "1b84396b44c7107a81d162e0b9bc6e5ac54a6eafca962e9642e82bb5b10a1bb5",
+    "crates/nextora-engine/src/server/control.rs": "475b9ff64de532d683b0451150bc268570de518fb34703ece3067c232276ae4a",
+    "crates/nextora-engine/src/server/hub.rs": "39c5ae37002d0263bef564bccb729f3a619c5f9b3841aa786d6a6593a952c194",
+    "crates/nextora-engine/src/server/insight.rs": "c159ee1ee7f7c1533e97c4b2f6e0167f035566ae210a940e8f78abafcb3735e0",
+    "crates/nextora-engine/src/server/progress.rs": "dee730f322c18b4770ce2d80f942735946f0c881c0a4a34692ad9789d123b07e",
+    "crates/nextora-engine/src/server/router.rs": "a97bc83866164310216c3f9e53594b72f285b57d1330fa72f855324b190d03e8",
+    "crates/nextora-engine/src/server/tuning.rs": "e6284132ef4ba49c6b621ed4575408fd8774a3c818ee395b425fc428d393db8f",
+    "crates/nextora-engine/src/sparse_attention.rs": "0aa5d859bcee504d94225a1e33711742a1382e0e905f51f6b13f662f3a3b3df8",
+    "crates/nextora-engine/src/speculative.rs": "75efe2995b5d21a7650966d4260114d15a474851108b485b688a5466a9b80744",
+    "crates/nextora-engine/src/speculative_sampling.rs": "dc0cb7d9486e8b728454d007c9bf2be283504cfb77eddbcc146ff53a3ea6f60f",
+    "crates/nextora-engine/src/target_tap_tests.rs": "c74fa78a482399cbaeffc8acfd120ae5aec5d21d7d7ea236eca0a9742777e892",
+    "crates/nextora-engine/src/tokenizer.rs": "829b6bfe8aa0854e0b2c3e309aeb43cce20a6da68701b3d72146922f47b16798",
+    "crates/nextora-engine/src/ui/app.js": "9074fc4ef7bfd00ac3490b82afcb41cffcb82bfcc7aaae227af02547f2cf8ca6",
+    "crates/nextora-engine/src/ui/chat.js": "76dbb8f56eb4065a3d8c1655334d2d4cad4d7e6d6748f30bde80a884895e5dcc",
+    "crates/nextora-engine/src/ui/index.html": "ee95fb9759c7a4f17f77f9efe6e7a55d2f92dd3d94ec2aa5675057cccd1f5530",
+    "crates/nextora-engine/src/ui/library.js": "0855edc86d6cf0ce4ab31945c0ab60fb7767ef1980414fbd12c30035c2269d8b",
+    "crates/nextora-engine/src/ui/router.js": "cb1e69ce6819d91e694fb52fddb76e93bfbbe6679b482595ffb21d3d519e930d",
+    "crates/nextora-engine/src/ui/style.css": "1e9f5f7c68b99a27beaf276da9555675a74c826a71dccba7bdf43f5c8405455e",
+    "crates/nextora-engine/src/ui/tuning.js": "dd34937f1a8235ce2b48b6d18e03f4e9c6d7203ad0fe68696f013c09ed7af33d",
+    "crates/nextora-engine/src/vulkan/attention_gpu_tests.rs": "da8046842bf2348559779ecda30a35830b37be48fcd0fb1aa1cd4a6d1bde397e",
+    "crates/nextora-engine/src/vulkan/compact_kv_gpu_tests.rs": "ac48af87eaa049cf3f66ee15933d0a5d29e4320f72af7e8e9a894e6c73865663",
+    "crates/nextora-engine/src/vulkan/compact_kv_tests.rs": "7f0d96cf40c2b33687eb4a57aad662763556333b14a87ee4284a688d9751fa4e",
+    "crates/nextora-engine/src/vulkan/context.rs": "f9b6aec6a901444d8582b57095e79eda114df3e0d8cd44424d1d79e7318e8fd9",
+    "crates/nextora-engine/src/vulkan/context_capacity_tests.rs": "521df9086c39cc13629c4bf0f78554ec37574453109daf66ef9a98443ec3e4e4",
+    "crates/nextora-engine/src/vulkan/direct_expert_tests.rs": "526f0d6db5612f388be5bfd9835aec474c13826f3e1a829e60b80689116d46ba",
+    "crates/nextora-engine/src/vulkan/direct_layer_trace_tests.rs": "5ddd0d848d0b4c4f20325e87a35413edcbbb9c661c1e2b7f6dda39980fc450a6",
+    "crates/nextora-engine/src/vulkan/direct_trajectory_tests.rs": "7d81cc01abb7eab5fbf7624c7c65e42f65cc7b6a59517c34a917980e72a4b602",
+    "crates/nextora-engine/src/vulkan/dspark.rs": "522b06d0194876fb80d69db0c14faf461a6dfb506d96e6c5fae97a363bafff46",
+    "crates/nextora-engine/src/vulkan/dspark_gpu_tests.rs": "b796d2bc32fc45f7925e8b1f455c5a9d2cb6c24c4019664c3dd036a9ba3efcf0",
+    "crates/nextora-engine/src/vulkan/expert_words.spv": "cf76d4f031bd549279185fda79a8600a1f6cc1e66ad3e9e62c8e83015fa266e3",
+    "crates/nextora-engine/src/vulkan/facade.rs": "b6c764c8de2aa0abc2bf3327ec904a99f67d89265873d81b2f15431ecfb8f055",
+    "crates/nextora-engine/src/vulkan/fast_dot_bench.rs": "7f2784eb1bb36529673b18dd0edbf8b6f3c04b3bd170b1212bbda7911e3ffc72",
+    "crates/nextora-engine/src/vulkan/fast_dot_tests.rs": "b394835e32a960d80d586663c365d210f81308be094d21b6a2d8484ff023875e",
+    "crates/nextora-engine/src/vulkan/hybrid.rs": "35e4e02e04e748524b231423402939dab60b177d88f64c83292f4504452879ec",
+    "crates/nextora-engine/src/vulkan/hybrid/deferred.rs": "89e57f34f99fea5be9e450fd899af54db90e3c960fba6c7d62f1ed7026c8bdcf",
+    "crates/nextora-engine/src/vulkan/long_attention.spv": "5510348002d515b30bbb3da9b3e24a91fa2214f85c540f9c6e4847af882f6abe",
+    "crates/nextora-engine/src/vulkan/managed.rs": "10aaac03246ec7015459e840b0269092e0607a3b7c209a5c7ccfa86552ca9835",
+    "crates/nextora-engine/src/vulkan/mod.rs": "41008afb3a2aae3199cdb782282ac74bd06d64dea65d46c2aaf062fe86bc9ccd",
+    "crates/nextora-engine/src/vulkan/numerical_probe_tests.rs": "3a988894cf9e8ea1c65f9f2ba857109a889497e00ed5ee0f1742d22ff64f4efb",
+    "crates/nextora-engine/src/vulkan/ops.spv": "65dc4beeb2be99d0691c2daf171fc1383e35aa3b3d862f61c1d71b40337daa06",
+    "crates/nextora-engine/src/vulkan/ops_direct.spv": "857a51dcdf09fa08aa23f0813c004546b7c38d17cadd6ade10443dd4c45af00b",
+    "crates/nextora-engine/src/vulkan/ops_fast.spv": "40b1f454c1fc940ba40942471f5922ff7d4bea43cad6953e89ec6f2a65f94591",
+    "crates/nextora-engine/src/vulkan/ops_fast_direct.spv": "e633b35f03cd65e1d30f61ee9ab62a484c620f4f91bca6e1fa980a031333bfab",
+    "crates/nextora-engine/src/vulkan/prefetch.rs": "7f8efed4844dee4e558b53363d358f709d84b0e8d8d97a9c904b92127ecfe537",
+    "crates/nextora-engine/src/vulkan/qwen38.rs": "16839baf76e0b8e90a157c1f6d31926df76343fff192a9b1edc31ea485e3816d",
+    "crates/nextora-engine/src/vulkan/resident.rs": "20853fc3e764e10a0a992bfb0454d09e36bf37742f57ef170c7f38019199206b",
+    "crates/nextora-engine/src/vulkan/router_f32.spv": "a55f1e9307c720109d102bcfc790c12cdae1c68ba4d3eee9e65a1961dfde4bdb",
+    "crates/nextora-engine/src/vulkan/sparse_attention.spv": "cd83295b14a732640a3e4d0da1bd2d5252443a6c8958bf32074aa2499bb250a9",
+    "crates/nextora-engine/src/vulkan/sparse_attention_tests.rs": "a0e9f7450a68b9bd68129025a5be5f5757c0334dc20ea1db30c8b4839f50e558",
+    "crates/nextora-engine/src/vulkan/speculative_gpu_tests.rs": "b9f00befe0da08b6ca18549261ea46878dab9a13644c63f33b597b153562b573",
+    "crates/nextora-engine/src/vulkan/target_tap_gpu_tests.rs": "d14fa471d53113f392c123879c08b8c4411b1206d164a781ebbb2a1eaa35ad5b",
+    "crates/nextora-engine/src/vulkan/tests.rs": "36bb91f642a58bba1fd80258658f37ab83223012d25306013532214979c6338d",
+    "crates/nextora-engine/src/vulkan/tiled_scores.spv": "0cd2d1db2b8b6a04d132111383d66f4942cb783baebbae27246d9bbf712318b3",
+    "rust-toolchain.toml": "409f0390ad160f7f4ec8c949b790c73147ebbaed21697cbefa28d64f511f8513",
+    "src/code_context.rs": "7cc317e95eab282f896093d8bbe0a604aa9f66998d0c24b2375158f39523ba16",
+    "src/main.rs": "b2589703ccd52f34f62f55930e87d7ff7f790d7bcaba95ddc81c4a58f8534772"
+  },
+  "publication_changed_file_sha256": {
+    ".github/workflows/ci.yml": "398f3c7ab3a7ad5f971e37ff4d9b42cdfae1471c666dc649549e609757f32ae0",
+    "README.md": "c6edd63e191c27b1ef3dcd732ade5c6a7ecbf2b8f9736a2990696b97901159d0",
+    "crates/nextora-engine/src/lib.rs": "475c7f35deba793162f18157c5aee048043efbfd4309df9ed70d97854f6abf28",
+    "crates/nextora-engine/src/protocol.rs": "da412bb01fd0d69deaef9ca3149c51c69a73402508762d965defafcec3872366",
+    "crates/nextora-engine/src/runtime.rs": "8441047c1123c58e32716fca5126ddb4461a29a9e10bc0d0c476fd5da13b3680",
+    "crates/nextora-engine/src/runtime_managed.rs": "05792dc7c86bd1f06a0a7db2fcad9eabc1d61d2d3337503b9dc981950e92d38c",
+    "crates/nextora-engine/src/runtime_managed_tests.rs": "21ac25c1d9e5b8e628cbd2727ef041186cdf6e7931e5c9c618acbca0e050f178",
+    "crates/nextora-engine/src/server.rs": "1b84396b44c7107a81d162e0b9bc6e5ac54a6eafca962e9642e82bb5b10a1bb5",
+    "crates/nextora-engine/src/server/router.rs": "a97bc83866164310216c3f9e53594b72f285b57d1330fa72f855324b190d03e8",
+    "crates/nextora-engine/src/ui/chat.js": "3203cd284a23974ce7435d721606118d03f7308df94e6f2236d4d22c49ac6ee3",
+    "crates/nextora-engine/src/ui/index.html": "ee95fb9759c7a4f17f77f9efe6e7a55d2f92dd3d94ec2aa5675057cccd1f5530",
+    "crates/nextora-engine/src/ui/router.js": "cb1e69ce6819d91e694fb52fddb76e93bfbbe6679b482595ffb21d3d519e930d",
+    "crates/nextora-engine/src/ui/style.css": "1e9f5f7c68b99a27beaf276da9555675a74c826a71dccba7bdf43f5c8405455e",
+    "docs/MODEL-ROUTER.md": "b046162b58ba0c64efbee5440de37396403612482626ce3474f660383eadae67",
+    "docs/NATIVE-ENGINE.md": "5ca55b482c3792685d4b75ebe5b35255ab74dfefee0cb09783001ba45d31e8b3",
+    "docs/README.md": "ba37917a40b6a2643efa7ef742f5f2fb2316cacbfdf1f9e0ee0249c2e94f7c2b",
+    "docs/ROADMAP.md": "a2fb68b9ee363954f3b111462d7ae947f16b1395765ec3c40f18ff4e3edbcc4d",
+    "scripts/validate-managed-router-models.py": "156f815ab35e19c9d9fa9dffe825a43667aff4237544d5043de0448a40a1f3df",
+    "scripts/validate-native-router-policy.py": "696f51db0b31478c916086c47d1ebe4cbfa50f04f712ae7ad89f9b4ccec0409e",
+    "scripts/validate-native-router-ui.py": "7715a4dbd0f093b88b9d389c4f8be56fe79c752577bd723acbc0053fd37e6acb"
+  },
+  "post_build_source_changes": {
+    "crates/nextora-engine/src/ui/chat.js": {
+      "compiled_sha256": "76dbb8f56eb4065a3d8c1655334d2d4cad4d7e6d6748f30bde80a884895e5dcc",
+      "publication_sha256": "3203cd284a23974ce7435d721606118d03f7308df94e6f2236d4d22c49ac6ee3"
+    }
+  },
+  "post_build_source_scope": "Only embedded ui/chat.js changed after the local build: unresolved aliases accept the largest candidate ceiling, concrete affinity retains its own cap, empty/unknown targets disable submission, and context-only resolution preserves a valid preview and can be cleared. The final browser regression is executed by hosted CI; no local browser pass is claimed. Rust inference, router and admission sources are identical to the compiled hashes.",
+  "binaries": {
+    "target/debug/nextora": {
+      "sha256": "aeb984c91b2c51dafbbee875f2b8af100f967e22cb5e957bc212a701367d69fc",
+      "bytes": 173595840
+    },
+    "target/release/nextora": {
+      "sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+      "bytes": 11769584
+    },
+    "target/release/nextora-cli": {
+      "sha256": "cffcb699fcbe050ac26cf06e97efdb6d32916f4aa091cd1cc70de4d9717748f8",
+      "bytes": 11769776
+    }
+  },
+  "rust_default": {
+    "command": "cargo test --locked --offline -p nextora-engine --lib --bins",
+    "summaries": [
+      "test result: ok. 264 passed; 0 failed; 51 ignored; 0 measured; 0 filtered out; finished in 0.50s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "warnings": 0,
+    "log": "artifacts/router-next-rust-default.log",
+    "log_sha256": "f21f68a069532156a4b8f8a63575038ba1a6ef95939572ce210f5f8b715d87da"
+  },
+  "rust_all_features": {
+    "command": "cargo test --locked --offline -p nextora-engine --all-features --lib --bins",
+    "summaries": [
+      "test result: ok. 269 passed; 0 failed; 53 ignored; 0 measured; 0 filtered out; finished in 0.50s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "warnings": 0,
+    "log": "artifacts/router-next-rust-all-final.log",
+    "log_sha256": "5b3ad51575803787c12430821cb8eb744586565a4a8bc58b0bc47f00b78dd47d"
+  },
+  "dedicated_managed_vulkan": {
+    "command": "NEXTORA_VULKAN_TEST=1 cargo test --locked --offline -p nextora-engine --all-features --lib managed_ -- --ignored --test-threads=1",
+    "summaries": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 2.74s"
+    ],
+    "warnings": 0,
+    "log": "artifacts/router-next-managed-vulkan.log",
+    "log_sha256": "ac2aeedceced093602dd336bce390d95af2b5a806738e1682362115c702eafbc"
+  },
+  "build_commands": [
+    {
+      "step": "rust-default",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "nextora-engine",
+        "--lib",
+        "--bins"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 117.08551297600206,
+      "log": "artifacts/router-next-rust-default.log"
+    },
+    {
+      "step": "binary-default",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "-p",
+        "nextora-engine",
+        "--profile",
+        "test",
+        "--bin",
+        "nextora"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.8813534840010107,
+      "log": "artifacts/router-next-binary-default.log"
+    },
+    {
+      "step": "mixed-default",
+      "command": [
+        "python3",
+        "scripts/validate-managed-router-models.py",
+        "--binary",
+        "target/debug/nextora",
+        "--output",
+        "artifacts/router-next-mixed-default.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.5064631959976396,
+      "log": "artifacts/router-next-mixed-default.log"
+    },
+    {
+      "step": "rust-all-final",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "nextora-engine",
+        "--all-features",
+        "--lib",
+        "--bins"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 68.02363987400167,
+      "log": "artifacts/router-next-rust-all-final.log"
+    },
+    {
+      "step": "release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "-p",
+        "nextora-engine",
+        "-p",
+        "nextora-cli",
+        "--all-features"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 103.45859681699949,
+      "log": "artifacts/router-next-release.log"
+    }
+  ],
+  "initial_validation_command_history": [
+    {
+      "step": "policy-cpu-final",
+      "command": [
+        "python3",
+        "scripts/validate-native-router-policy.py",
+        "--binary",
+        "target/release/nextora",
+        "--backend",
+        "cpu",
+        "--output",
+        "artifacts/router-next-policy-cpu-final.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.44705524500022875,
+      "log": "artifacts/router-next-policy-cpu-final.log",
+      "software_vulkan": false
+    },
+    {
+      "step": "mixed-all",
+      "command": [
+        "python3",
+        "scripts/validate-managed-router-models.py",
+        "--binary",
+        "target/release/nextora",
+        "--require-minicpm5",
+        "--output",
+        "artifacts/router-next-mixed-all.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.2322113000045647,
+      "log": "artifacts/router-next-mixed-all.log",
+      "software_vulkan": false
+    },
+    {
+      "step": "router-cpu",
+      "command": [
+        "python3",
+        "scripts/validate-native-router.py",
+        "--binary",
+        "target/release/nextora",
+        "--backend",
+        "cpu",
+        "--output",
+        "artifacts/router-next-cpu.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 10.527714426003513,
+      "log": "artifacts/router-next-router-cpu.log",
+      "software_vulkan": false
+    },
+    {
+      "step": "api",
+      "command": [
+        "python3",
+        "scripts/validate-native-api.py",
+        "--binary",
+        "target/release/nextora",
+        "--output",
+        "artifacts/router-next-api.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.3749711249984102,
+      "log": "artifacts/router-next-api.log",
+      "software_vulkan": false
+    },
+    {
+      "step": "cli",
+      "command": [
+        "python3",
+        "scripts/validate-nextora.py",
+        "--binary",
+        "target/release/nextora",
+        "--frontend",
+        "target/release/nextora-cli",
+        "--output",
+        "artifacts/router-next-cli.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.17501930199796334,
+      "log": "artifacts/router-next-cli.log",
+      "software_vulkan": false
+    },
+    {
+      "step": "managed-vulkan",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "nextora-engine",
+        "--all-features",
+        "--lib",
+        "managed_",
+        "--",
+        "--ignored",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.954562573999283,
+      "log": "artifacts/router-next-managed-vulkan.log",
+      "software_vulkan": true
+    },
+    {
+      "step": "router-vulkan",
+      "command": [
+        "python3",
+        "scripts/validate-native-router.py",
+        "--binary",
+        "target/release/nextora",
+        "--backend",
+        "vulkan",
+        "--output",
+        "artifacts/router-next-vulkan.json"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 60.75058166300005,
+      "log": "artifacts/router-next-router-vulkan.log",
+      "software_vulkan": true
+    },
+    {
+      "step": "policy-vulkan",
+      "command": [
+        "python3",
+        "scripts/validate-native-router-policy.py",
+        "--binary",
+        "target/release/nextora",
+        "--backend",
+        "vulkan",
+        "--output",
+        "artifacts/router-next-policy-vulkan.json"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 8.923161779996008,
+      "log": "artifacts/router-next-policy-vulkan.log",
+      "software_vulkan": true
+    }
+  ],
+  "final_policy_rechecks": {
+    "reason": "The first Vulkan policy attempt used an unsupported 131072-position graph. The final harness uses Vulkan context32768/output16384 and preserves CPU context131072/output65536. Both backends were rerun with matching final validator hashes.",
+    "cpu": {
+      "source_report": "artifacts/router-next-policy-cpu-final.json",
+      "source_report_sha256": "08ad9b8061338afe83fc11f55e2193c9440ea4d680fa3382b0fd8f0af63b2875",
+      "report": {
+        "schema": "nextora.validation.router-policy.v1",
+        "status": "passed",
+        "backend": "cpu",
+        "platform": "Linux",
+        "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+        "validator_sha256": "696f51db0b31478c916086c47d1ebe4cbfa50f04f712ae7ad89f9b4ccec0409e",
+        "helper_sha256": "fbb4b5378af9554ef77bfb2862dc8de4880b20fc6661324c3b2205323f539a2a",
+        "busy_context_tokens": 131072,
+        "busy_output_tokens": 65536,
+        "checks": [
+          "Route preview retains Bearer, Origin and JSON transport enforcement",
+          "Malformed preview fields and conflicting token limits fail without loading",
+          "Cold route previews explain output exclusions and leave all resource counters unchanged",
+          "Impossible alias and exact-ID limits fail before loading; colliding aliases never redirect exact IDs",
+          "A cold alias loads only the model that can satisfy its explicit output limit",
+          "Omitted output limits use the selected model's actual default",
+          "Both token-limit spellings drive chat/context selection; disagreement fails before loading",
+          "Aliases avoid active failure cooldowns; explicit failed IDs retain their errors",
+          "An alias executes on an idle model while its earlier destination and FIFO waiter remain busy",
+          "Alias traffic and cancelled exact-ID waiters release all admission credits",
+          "Independent waiting body budget rejects overflow and cancellation restores reusable credits",
+          "Independent waiting count budget rejects overflow and cancellation restores reusable credits",
+          "Waiting-body configuration rejects zero, overflow, negative and non-integer limits"
+        ],
+        "pretrained_model_quality_tested": false,
+        "learned_routing_tested": false,
+        "physical_gpu_performance_tested": false,
+        "network_used": false,
+        "fixtures": [
+          {
+            "id": "a.gguf",
+            "output": "A",
+            "layers": 4,
+            "declared_context_tokens": 131072,
+            "bytes": 240128,
+            "sha256": "3c3d4859be3c5aec124665b1c2c55c87f9db0b0d4bca9fcd651cc05cff2d2008",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "b.gguf",
+            "output": "B",
+            "layers": 4,
+            "declared_context_tokens": 131072,
+            "bytes": 240128,
+            "sha256": "0d69e33191f5a4f7eed65107fa839413208c127e276e8e2069a65e31af01e252",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "c.gguf",
+            "output": "C",
+            "layers": 4,
+            "declared_context_tokens": 131072,
+            "bytes": 240128,
+            "sha256": "39dfb04cd1835b778968bb877b8e570f831c2a7adcd878d7935046a7595a8a8e",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "failure.gguf",
+            "output": "D",
+            "layers": 4,
+            "declared_context_tokens": 131072,
+            "bytes": 240128,
+            "sha256": "303e1a01e17468104200dbae6c6517d8dc08f8193687596ec2f6c8c47d588af9",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          }
+        ],
+        "checks_passed": 13,
+        "elapsed_seconds": 0.38299862700660015
+      }
+    },
+    "vulkan": {
+      "source_report": "artifacts/router-next-policy-vulkan.json",
+      "source_report_sha256": "18544e47bf8ab427227792ec3e9650d33f21c60c297737917825f236794fd173",
+      "report": {
+        "schema": "nextora.validation.router-policy.v1",
+        "status": "passed",
+        "backend": "vulkan",
+        "platform": "Linux",
+        "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+        "validator_sha256": "696f51db0b31478c916086c47d1ebe4cbfa50f04f712ae7ad89f9b4ccec0409e",
+        "helper_sha256": "fbb4b5378af9554ef77bfb2862dc8de4880b20fc6661324c3b2205323f539a2a",
+        "busy_context_tokens": 32768,
+        "busy_output_tokens": 16384,
+        "checks": [
+          "Route preview retains Bearer, Origin and JSON transport enforcement",
+          "Malformed preview fields and conflicting token limits fail without loading",
+          "Cold route previews explain output exclusions and leave all resource counters unchanged",
+          "Impossible alias and exact-ID limits fail before loading; colliding aliases never redirect exact IDs",
+          "A cold alias loads only the model that can satisfy its explicit output limit",
+          "Omitted output limits use the selected model's actual default",
+          "Both token-limit spellings drive chat/context selection; disagreement fails before loading",
+          "Aliases avoid active failure cooldowns; explicit failed IDs retain their errors",
+          "An alias executes on an idle model while its earlier destination and FIFO waiter remain busy",
+          "Alias traffic and cancelled exact-ID waiters release all admission credits",
+          "Independent waiting body budget rejects overflow and cancellation restores reusable credits",
+          "Independent waiting count budget rejects overflow and cancellation restores reusable credits",
+          "Waiting-body configuration rejects zero, overflow, negative and non-integer limits"
+        ],
+        "pretrained_model_quality_tested": false,
+        "learned_routing_tested": false,
+        "physical_gpu_performance_tested": false,
+        "network_used": false,
+        "fixtures": [
+          {
+            "id": "a.gguf",
+            "output": "A",
+            "layers": 1,
+            "declared_context_tokens": 32768,
+            "bytes": 113792,
+            "sha256": "371e002332e0c6c2f1ff4a960a418f5d0fad8b66d2aedec1d8d03ffde0ac9002",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "b.gguf",
+            "output": "B",
+            "layers": 1,
+            "declared_context_tokens": 32768,
+            "bytes": 113792,
+            "sha256": "13546368084338fef72e40ada19d5988b50586bf9abb285d24981d84b0651868",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "c.gguf",
+            "output": "C",
+            "layers": 1,
+            "declared_context_tokens": 32768,
+            "bytes": 113792,
+            "sha256": "77bf400a225295eccf3c1a9ac67aa73ddf1261a0b5f3c9d5fee382cdd586fcaf",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "failure.gguf",
+            "output": "D",
+            "layers": 1,
+            "declared_context_tokens": 32768,
+            "bytes": 113792,
+            "sha256": "f20c882cd7189ec70891f02929aa672743ab08bd69021bcb1c93b95b1c5ef7b3",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          }
+        ],
+        "checks_passed": 13,
+        "elapsed_seconds": 23.6308932000029
+      }
+    },
+    "initial_vulkan_failure": {
+      "source_report": "artifacts/router-next-policy-vulkan-initial.json",
+      "source_report_sha256": "130d0ca8941021026886e514e395731523d69fe94de6779cf12b3c752066b145",
+      "report": {
+        "schema": "nextora.validation.router-policy.v1",
+        "status": "failed",
+        "backend": "vulkan",
+        "platform": "Linux",
+        "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+        "validator_sha256": "adf0158082e1af95bab71d9980c7744bf1173436834adce21db8882f1513cad7",
+        "helper_sha256": "fbb4b5378af9554ef77bfb2862dc8de4880b20fc6661324c3b2205323f539a2a",
+        "checks": [
+          "Route preview retains Bearer, Origin and JSON transport enforcement",
+          "Malformed preview fields and conflicting token limits fail without loading",
+          "Cold route previews explain output exclusions and leave all resource counters unchanged",
+          "Impossible alias and exact-ID limits fail before loading; colliding aliases never redirect exact IDs",
+          "A cold alias loads only the model that can satisfy its explicit output limit",
+          "Omitted output limits use the selected model's actual default",
+          "Both token-limit spellings drive chat/context selection; disagreement fails before loading",
+          "Aliases avoid active failure cooldowns; explicit failed IDs retain their errors"
+        ],
+        "pretrained_model_quality_tested": false,
+        "learned_routing_tested": false,
+        "physical_gpu_performance_tested": false,
+        "network_used": false,
+        "fixtures": [
+          {
+            "id": "a.gguf",
+            "output": "A",
+            "layers": 1,
+            "declared_context_tokens": 131072,
+            "bytes": 113792,
+            "sha256": "b733aa3fdc9993b251a0d0e11d06d64982cdd03fb1407e29e41a73d1d6ea9931",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "b.gguf",
+            "output": "B",
+            "layers": 1,
+            "declared_context_tokens": 131072,
+            "bytes": 113792,
+            "sha256": "3557d8d715eb9c32d70150c1910d45dc1bf0b7e573d61c120d7d065f497c587c",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "c.gguf",
+            "output": "C",
+            "layers": 1,
+            "declared_context_tokens": 131072,
+            "bytes": 113792,
+            "sha256": "27f1c05af0f5676ce4f6d9f6a69d3d9633a13a65475a445811c88743e9f52fd4",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          },
+          {
+            "id": "failure.gguf",
+            "output": "D",
+            "layers": 1,
+            "declared_context_tokens": 131072,
+            "bytes": 113792,
+            "sha256": "9fdcc5bede54d00f91e12b4ef4a4f876b098a17d1cd2b2151d416d96b6469791",
+            "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+          }
+        ],
+        "failure": "AssertionError: generation for a.gguf failed: {'error': {'code': None, 'message': 'model \"a.gguf\" unavailable (brief retry cooldown): context exceeds this graph\\'s Vulkan attention dispatch limit', 'type': 'invalid_request_error'}}",
+        "checks_passed": 8,
+        "elapsed_seconds": 8.85612620000029
+      }
+    }
+  },
+  "managed_families_default": {
+    "source_report": "artifacts/router-next-mixed-default.json",
+    "source_report_sha256": "b2171d3a35359a1978c331368a16cf6bd98c6d5fb0e2d59dcd71f9d75713598f",
+    "report": {
+      "schema": "nextora.validation.managed_router_models.v1",
+      "status": "passed",
+      "failure": null,
+      "checks_passed": 13,
+      "checks": [
+        "Native binary exposes an explicit MiniCPM5 feature capability and satisfies requested feature requirements",
+        "Managed MoE rejects Vulkan and binding Auto GPU settings before driver-dependent loading",
+        "Managed CPU MoE rejects an unreserved positive owned expert-cache budget",
+        "Default build positively rejects MiniCPM5 admission because its feature is disabled",
+        "Mixed registry exposes checked dense/MoE architectures while all models are initially unloaded",
+        "Dense Qwen3 and Qwen3 MoE execute together with retained CPU residency and no device reservation",
+        "Dense and MoE aliases preserve deterministic output and disclose the concrete executing model",
+        "MoE SSE preserves JSON output and one concrete response identity through DONE",
+        "Each model retains its own output defaults and context admission",
+        "Identical cache salts isolate dense/MoE state while preserving valid same-model reuse",
+        "Capacity eviction and alias reload preserve MoE output while recreating its released cache",
+        "Explicit unload releases every resident runtime, cached sequence, waiter and host/device reservation",
+        "Managed Auto selects CPU for MoE, serves the configured default and releases all reservations"
+      ],
+      "checks_skipped": 0,
+      "backend": "cpu",
+      "binary_sha256": "aeb984c91b2c51dafbbee875f2b8af100f967e22cb5e957bc212a701367d69fc",
+      "validator_sha256": "156f815ab35e19c9d9fa9dffe825a43667aff4237544d5043de0448a40a1f3df",
+      "helper_sha256": {
+        "validate-native-router.py": "fbb4b5378af9554ef77bfb2862dc8de4880b20fc6661324c3b2205323f539a2a",
+        "native-fixtures.py": "09963bc26e0afd64e7d616b4415615aa286879de9af4e3363cf9ebfa7eb52bdd"
+      },
+      "minicpm5": {
+        "compiled": false,
+        "required": false,
+        "outcome": "disabled_admission_rejection_verified"
+      },
+      "fixtures": [
+        {
+          "id": "dense.gguf",
+          "architecture": "qwen3",
+          "source": "tests/fixtures/tiny-qwen3.gguf",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69",
+          "sha256": "471bcc080aca7567cd6d422de1765b896093dcdf3cfec893e5a97fd1b349ba51",
+          "bytes": 113696,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "moe.gguf",
+          "architecture": "qwen3moe",
+          "source": "tests/fixtures/tiny-qwen3moe.gguf",
+          "source_sha256": "a5c3df3b15a2d24017176a8d5ff742c5d8ca537aef599933bf2d6147392deba7",
+          "sha256": "db667a0025c5a7d316654c3f43d3affc3fcd7b78f30b159f9c72cca3da0aefc2",
+          "bytes": 188256,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "dense-spare.gguf",
+          "architecture": "qwen3",
+          "source": "tests/fixtures/tiny-qwen3.gguf",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69",
+          "sha256": "471bcc080aca7567cd6d422de1765b896093dcdf3cfec893e5a97fd1b349ba51",
+          "bytes": 113696,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "minicpm5.gguf",
+          "architecture": "minicpm5_moe",
+          "source": "tests/fixtures/tiny-minicpm5.gguf",
+          "source_sha256": "72604670622bc6c4ed0e255132d258a0951dce0ef2e8a88800ca7d115bccfa46",
+          "sha256": "96202b0c8554a2e6529018b6134f3a5c270259fd9cc5ec0c92cdd7476b3f5587",
+          "bytes": 39744,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        }
+      ],
+      "policy_rejections": [
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "vulkan"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; shared Vulkan residency supports dense qwen3 only\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--device",
+            "0"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--vram-mib",
+            "128"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--allow-software-vulkan"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "cpu",
+            "--expert-ram-mib",
+            "64"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "no owned expert cache",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed residency uses mapped experts with no owned expert cache; --expert-ram-mib must be omitted or 0\n"
+        },
+        {
+          "model": "minicpm5.gguf",
+          "arguments": [
+            "--backend",
+            "cpu"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "experimental-minicpm5",
+          "diagnostic": "Error: managed routing policy for \"minicpm5.gguf\"\n\nCaused by:\n    managed MiniCPM5 requires an experimental-minicpm5 build\n"
+        }
+      ],
+      "observations": {
+        "dense": {
+          "message": {
+            "content": "AA",
+            "role": "assistant"
+          },
+          "finish_reason": "length",
+          "prompt_tokens": 30,
+          "completion_tokens": 2
+        },
+        "moe": {
+          "message": {
+            "content": "AA",
+            "role": "assistant"
+          },
+          "finish_reason": "length",
+          "prompt_tokens": 30,
+          "completion_tokens": 2
+        },
+        "resident_memory": {
+          "adapter": null,
+          "allocation_count_reserved": 0,
+          "device_budget_bytes": 0,
+          "device_measurement": "one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
+          "device_reserved_bytes": 0,
+          "expert_cache_policy": "mapped_experts_no_owned_cache",
+          "host_budget_bytes": 1073741824,
+          "host_headroom_policy": "MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
+          "host_measurement": "planned_allowance_not_process_rss",
+          "host_reserved_bytes": 272935072,
+          "os_margin_bytes": 0,
+          "policy": "managed_ordinary_attention_checked_aggregate_reservations",
+          "resident_models": 2,
+          "shared_device": null
+        },
+        "released_snapshot": {
+          "abandoned_loads": 0,
+          "active_leases": 0,
+          "aliases": {
+            "dense_task": [
+              "dense.gguf"
+            ],
+            "moe_task": [
+              "moe.gguf"
+            ]
+          },
+          "cancel_policy": "disconnect/deadline releases only that waiter; shared load continues for other clients; submitted compute is not preempted",
+          "configuration": "immutable until service restart",
+          "default_model": "moe.gguf",
+          "evictions": 6,
+          "limits": {
+            "idle_timeout_secs": 300,
+            "max_loading": 1,
+            "max_resident_models": 2,
+            "max_waiter_bytes": 67108864,
+            "max_waiters": 8,
+            "max_waiting_body_mib": 64
+          },
+          "load_policy": "one coalesced loader; no generation permit while loading; request leases pin model instances",
+          "loading": 0,
+          "memory": {
+            "adapter": null,
+            "allocation_count_reserved": 0,
+            "device_budget_bytes": 0,
+            "device_measurement": "one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
+            "device_reserved_bytes": 0,
+            "expert_cache_policy": "mapped_experts_no_owned_cache",
+            "host_budget_bytes": 1073741824,
+            "host_headroom_policy": "MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
+            "host_measurement": "planned_allowance_not_process_rss",
+            "host_reserved_bytes": 0,
+            "os_margin_bytes": 0,
+            "policy": "managed_ordinary_attention_checked_aggregate_reservations",
+            "resident_models": 0,
+            "shared_device": null
+          },
+          "models": [
+            {
+              "active_leases": 0,
+              "architecture": "qwen3",
+              "coalesced_waiters": 0,
+              "ctx": 384,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "dense-spare.gguf",
+              "idle_seconds": 0.007124595,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 1,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.007811952,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 1,
+              "max_tokens": 3,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            },
+            {
+              "active_leases": 0,
+              "architecture": "qwen3",
+              "coalesced_waiters": 0,
+              "ctx": 256,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "dense.gguf",
+              "idle_seconds": 0.009078877,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 2,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.010510881,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 2,
+              "max_tokens": 4,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            },
+            {
+              "active_leases": 0,
+              "architecture": "qwen3moe",
+              "coalesced_waiters": 0,
+              "ctx": 2048,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "moe.gguf",
+              "idle_seconds": 0.004787796,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 3,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.004228147,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 3,
+              "max_tokens": 6,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            }
+          ],
+          "resident_models": 0,
+          "routing_policy": "exact ID first; explicit output limit and failure cooldown filter alias candidates; ready available, ready busy, loading, cold, then evicting; configuration order breaks ties",
+          "schema": "nextora.router.v1",
+          "version": 1,
+          "waiter_byte_scope": "buffered waiting request bodies; separate from managed model RAM reservations",
+          "waiter_bytes": 0,
+          "waiter_high_water": 1,
+          "waiters": 0
+        }
+      },
+      "elapsed_seconds": 0.40211835999798495,
+      "pretrained_model_quality_tested": false,
+      "physical_gpu_performance_tested": false,
+      "scope": "Real local HTTP/SSE over committed untrained dense Qwen3/Qwen3 MoE and enabled MiniCPM5 fixtures; Rust tests provide the ordinary-CPU numerical oracle"
+    }
+  },
+  "managed_families_all_features": {
+    "source_report": "artifacts/router-next-mixed-all.json",
+    "source_report_sha256": "3006d4a2b62217227f1ec323e2e7a2a4af9c7cdff3ae122fdf51b6110f15084b",
+    "report": {
+      "schema": "nextora.validation.managed_router_models.v1",
+      "status": "passed",
+      "failure": null,
+      "checks_passed": 14,
+      "checks": [
+        "Native binary exposes an explicit MiniCPM5 feature capability and satisfies requested feature requirements",
+        "Managed MoE rejects Vulkan and binding Auto GPU settings before driver-dependent loading",
+        "Managed CPU MoE rejects an unreserved positive owned expert-cache budget",
+        "Enabled managed MiniCPM5 also rejects explicit Vulkan",
+        "Mixed registry exposes checked dense/MoE architectures while all models are initially unloaded",
+        "Dense Qwen3 and Qwen3 MoE execute together with retained CPU residency and no device reservation",
+        "Dense and MoE aliases preserve deterministic output and disclose the concrete executing model",
+        "MoE SSE preserves JSON output and one concrete response identity through DONE",
+        "Each model retains its own output defaults and context admission",
+        "Identical cache salts isolate dense/MoE state while preserving valid same-model reuse",
+        "Capacity eviction and alias reload preserve MoE output while recreating its released cache",
+        "Enabled MiniCPM5 executes its embedded template with aliases, co-residency and consistent reload",
+        "Explicit unload releases every resident runtime, cached sequence, waiter and host/device reservation",
+        "Managed Auto selects CPU for MoE, serves the configured default and releases all reservations"
+      ],
+      "checks_skipped": 0,
+      "backend": "cpu",
+      "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+      "validator_sha256": "156f815ab35e19c9d9fa9dffe825a43667aff4237544d5043de0448a40a1f3df",
+      "helper_sha256": {
+        "validate-native-router.py": "fbb4b5378af9554ef77bfb2862dc8de4880b20fc6661324c3b2205323f539a2a",
+        "native-fixtures.py": "09963bc26e0afd64e7d616b4415615aa286879de9af4e3363cf9ebfa7eb52bdd"
+      },
+      "minicpm5": {
+        "compiled": true,
+        "required": true,
+        "outcome": "compiled_mixed_http_execution_verified"
+      },
+      "fixtures": [
+        {
+          "id": "dense.gguf",
+          "architecture": "qwen3",
+          "source": "tests/fixtures/tiny-qwen3.gguf",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69",
+          "sha256": "471bcc080aca7567cd6d422de1765b896093dcdf3cfec893e5a97fd1b349ba51",
+          "bytes": 113696,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "moe.gguf",
+          "architecture": "qwen3moe",
+          "source": "tests/fixtures/tiny-qwen3moe.gguf",
+          "source_sha256": "a5c3df3b15a2d24017176a8d5ff742c5d8ca537aef599933bf2d6147392deba7",
+          "sha256": "db667a0025c5a7d316654c3f43d3affc3fcd7b78f30b159f9c72cca3da0aefc2",
+          "bytes": 188256,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "dense-spare.gguf",
+          "architecture": "qwen3",
+          "source": "tests/fixtures/tiny-qwen3.gguf",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69",
+          "sha256": "471bcc080aca7567cd6d422de1765b896093dcdf3cfec893e5a97fd1b349ba51",
+          "bytes": 113696,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        },
+        {
+          "id": "minicpm5.gguf",
+          "architecture": "minicpm5_moe",
+          "source": "tests/fixtures/tiny-minicpm5.gguf",
+          "source_sha256": "72604670622bc6c4ed0e255132d258a0951dce0ef2e8a88800ca7d115bccfa46",
+          "sha256": "96202b0c8554a2e6529018b6134f3a5c270259fd9cc5ec0c92cdd7476b3f5587",
+          "bytes": 39744,
+          "declared_context_tokens": 4096,
+          "transformation": "Declared context changed to 4096; weights, tokenizer and existing template preserved"
+        }
+      ],
+      "policy_rejections": [
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "vulkan"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; shared Vulkan residency supports dense qwen3 only\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--device",
+            "0"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--vram-mib",
+            "128"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "auto",
+            "--allow-software-vulkan"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed qwen3moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed qwen3moe residency requires CPU; auto cannot discard explicit Vulkan settings\n"
+        },
+        {
+          "model": "moe.gguf",
+          "arguments": [
+            "--backend",
+            "cpu",
+            "--expert-ram-mib",
+            "64"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "no owned expert cache",
+          "diagnostic": "Error: managed routing policy for \"moe.gguf\"\n\nCaused by:\n    managed residency uses mapped experts with no owned expert cache; --expert-ram-mib must be omitted or 0\n"
+        },
+        {
+          "model": "minicpm5.gguf",
+          "arguments": [
+            "--backend",
+            "vulkan"
+          ],
+          "returncode": 1,
+          "expected_diagnostic": "managed minicpm5_moe residency requires CPU",
+          "diagnostic": "Error: managed routing policy for \"minicpm5.gguf\"\n\nCaused by:\n    managed minicpm5_moe residency requires CPU; shared Vulkan residency supports dense qwen3 only\n"
+        }
+      ],
+      "observations": {
+        "dense": {
+          "message": {
+            "content": "AA",
+            "role": "assistant"
+          },
+          "finish_reason": "length",
+          "prompt_tokens": 30,
+          "completion_tokens": 2
+        },
+        "moe": {
+          "message": {
+            "content": "AA",
+            "role": "assistant"
+          },
+          "finish_reason": "length",
+          "prompt_tokens": 30,
+          "completion_tokens": 2
+        },
+        "resident_memory": {
+          "adapter": null,
+          "allocation_count_reserved": 0,
+          "device_budget_bytes": 0,
+          "device_measurement": "one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
+          "device_reserved_bytes": 0,
+          "expert_cache_policy": "mapped_experts_no_owned_cache",
+          "host_budget_bytes": 1073741824,
+          "host_headroom_policy": "MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
+          "host_measurement": "planned_allowance_not_process_rss",
+          "host_reserved_bytes": 272935072,
+          "os_margin_bytes": 0,
+          "policy": "managed_ordinary_attention_checked_aggregate_reservations",
+          "resident_models": 2,
+          "shared_device": null
+        },
+        "minicpm5": {
+          "message": {
+            "content": "\ufffdm",
+            "role": "assistant"
+          },
+          "finish_reason": "length",
+          "prompt_tokens": 24,
+          "completion_tokens": 2
+        },
+        "released_snapshot": {
+          "abandoned_loads": 0,
+          "active_leases": 0,
+          "aliases": {
+            "dense_task": [
+              "dense.gguf"
+            ],
+            "minicpm_task": [
+              "minicpm5.gguf"
+            ],
+            "moe_task": [
+              "moe.gguf"
+            ]
+          },
+          "cancel_policy": "disconnect/deadline releases only that waiter; shared load continues for other clients; submitted compute is not preempted",
+          "configuration": "immutable until service restart",
+          "default_model": "moe.gguf",
+          "evictions": 9,
+          "limits": {
+            "idle_timeout_secs": 300,
+            "max_loading": 1,
+            "max_resident_models": 2,
+            "max_waiter_bytes": 67108864,
+            "max_waiters": 8,
+            "max_waiting_body_mib": 64
+          },
+          "load_policy": "one coalesced loader; no generation permit while loading; request leases pin model instances",
+          "loading": 0,
+          "memory": {
+            "adapter": null,
+            "allocation_count_reserved": 0,
+            "device_budget_bytes": 0,
+            "device_measurement": "one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
+            "device_reserved_bytes": 0,
+            "expert_cache_policy": "mapped_experts_no_owned_cache",
+            "host_budget_bytes": 1073741824,
+            "host_headroom_policy": "MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
+            "host_measurement": "planned_allowance_not_process_rss",
+            "host_reserved_bytes": 0,
+            "os_margin_bytes": 0,
+            "policy": "managed_ordinary_attention_checked_aggregate_reservations",
+            "resident_models": 0,
+            "shared_device": null
+          },
+          "models": [
+            {
+              "active_leases": 0,
+              "architecture": "qwen3",
+              "coalesced_waiters": 0,
+              "ctx": 384,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "dense-spare.gguf",
+              "idle_seconds": 0.017040211,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 1,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.017252162,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 1,
+              "max_tokens": 3,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            },
+            {
+              "active_leases": 0,
+              "architecture": "qwen3",
+              "coalesced_waiters": 0,
+              "ctx": 256,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "dense.gguf",
+              "idle_seconds": 0.010325465,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 3,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.009206882,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 3,
+              "max_tokens": 4,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            },
+            {
+              "active_leases": 0,
+              "architecture": "minicpm5_moe",
+              "coalesced_waiters": 0,
+              "ctx": 512,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "minicpm5.gguf",
+              "idle_seconds": 0.003601844,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 2,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.004705585,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 2,
+              "max_tokens": 4,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            },
+            {
+              "active_leases": 0,
+              "architecture": "qwen3moe",
+              "coalesced_waiters": 0,
+              "ctx": 2048,
+              "device_reservation_bytes": 0,
+              "host_reservation_bytes": 0,
+              "id": "moe.gguf",
+              "idle_seconds": 0.014941274,
+              "idle_sequences": 0,
+              "last_error": null,
+              "load_attempts": 3,
+              "load_progress": {
+                "bytes_loaded": null,
+                "completed": null,
+                "elapsed_seconds": 0.014404534,
+                "experts_ready": null,
+                "message": "Model unloaded",
+                "stage": "idle",
+                "total": null,
+                "unit": null
+              },
+              "loads": 3,
+              "max_tokens": 6,
+              "parallel": 1,
+              "pinned": false,
+              "planned_device_reservation_bytes": 0,
+              "planned_host_reservation_bytes": 0,
+              "retry_after_seconds": null,
+              "state": "unloaded",
+              "waiters": 0
+            }
+          ],
+          "resident_models": 0,
+          "routing_policy": "exact ID first; explicit output limit and failure cooldown filter alias candidates; ready available, ready busy, loading, cold, then evicting; configuration order breaks ties",
+          "schema": "nextora.router.v1",
+          "version": 1,
+          "waiter_byte_scope": "buffered waiting request bodies; separate from managed model RAM reservations",
+          "waiter_bytes": 0,
+          "waiter_high_water": 1,
+          "waiters": 0
+        }
+      },
+      "elapsed_seconds": 0.1447305010005948,
+      "pretrained_model_quality_tested": false,
+      "physical_gpu_performance_tested": false,
+      "scope": "Real local HTTP/SSE over committed untrained dense Qwen3/Qwen3 MoE and enabled MiniCPM5 fixtures; Rust tests provide the ordinary-CPU numerical oracle"
+    }
+  },
+  "existing_router_cpu": {
+    "source_report": "artifacts/router-next-cpu.json",
+    "source_report_sha256": "ca8a19f55f1a33b225b007121c5b27b4617c34a98d24ea5216aa7a31767dc42d",
+    "report": {
+      "schema": "nextora.validation.router.v1",
+      "status": "passed",
+      "failure": null,
+      "checks_passed": 25,
+      "checks": [
+        "Invalid registry versions, aliases, traversal, duplicate IDs, zero budgets and unknown fields fail at startup",
+        "Router status and preload require Bearer authentication",
+        "All-cold startup is healthy and exposes every registered exact model ID",
+        "Conflicting global configuration, tuning and Hub mutations return 409",
+        "Missing, unknown and path-traversal model selections fail without loading",
+        "Two distinguishable models load lazily and remain resident; exact IDs override colliding aliases",
+        "Task aliases and explicit auto default select concrete IDs and report routing",
+        "Context preview uses the resolved model's template and tokenizer",
+        "Alias streaming retains one concrete model and response identity through DONE",
+        "Identical cache namespaces isolate model state while preserving same-model prefix reuse",
+        "Router preload/unload and legacy model-load aliases manage idle residency",
+        "Four concurrent first-use requests complete with exactly one successful cold load",
+        "A checkpoint becoming unavailable fails independently while other resident models still execute",
+        "Completed requests release waiting credits and aggregate reservations stay within both budgets",
+        "Aggregate RAM pressure evicts an idle model with spare resident slots and retries within both budgets",
+        "Residency pressure evicts the least-recently-used idle model and respects the resident cap",
+        "Explicit unload refuses a busy model and automatic eviction preserves its active stream",
+        "A per-model waiting request does not occupy another model's execution slot and cancellation releases it",
+        "Cancelling the active stream releases its model lease and generation permit",
+        "Cold-load waiters are separately bounded and overflow returns 429",
+        "Cancelling one coalesced cold client preserves the surviving client and one successful load",
+        "Cancelling the final client before capacity is available abandons the unused load plan",
+        "One deadline spans cold capacity waiting, loading and global generation admission",
+        "A timed-out routed request releases both registry and generation queue credits",
+        "A model exceeding the shared RAM budget is rejected before residency without leaking reservations"
+      ],
+      "backend": "cpu",
+      "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+      "fixtures": [
+        {
+          "id": "a.gguf",
+          "output": "A",
+          "layers": 4,
+          "declared_context_tokens": 32768,
+          "bytes": 240160,
+          "sha256": "18291c8073ec83a1f4902afb80bc80b9050af304630b0a864d098b65b9210621",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "b.gguf",
+          "output": "B",
+          "layers": 4,
+          "declared_context_tokens": 32768,
+          "bytes": 240160,
+          "sha256": "6a1fd045a78ad71ba859d0c32f7817e75cb487b71771e3d05a4da9425f0642c3",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "c.gguf",
+          "output": "C",
+          "layers": 4,
+          "declared_context_tokens": 32768,
+          "bytes": 240160,
+          "sha256": "6f17b988c31a7d19152e825cdecbba6671936df0f1d963ba92e4614fc14d0949",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "failure.gguf",
+          "output": "D",
+          "layers": 1,
+          "declared_context_tokens": 32768,
+          "bytes": 113824,
+          "sha256": "b3812c6ecfedcf811c99c04a32a0e51be68461692d65c3ec0332ff28017929ae",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        }
+      ],
+      "elapsed_seconds": 10.42339451800217,
+      "pretrained_model_quality_tested": false
+    }
+  },
+  "existing_router_vulkan": {
+    "source_report": "artifacts/router-next-vulkan.json",
+    "source_report_sha256": "ccda807f468c3001bb98a950b7ac2f11aa386e188da17a5eef0a9ffae70f47a7",
+    "report": {
+      "schema": "nextora.validation.router.v1",
+      "status": "passed",
+      "failure": null,
+      "checks_passed": 25,
+      "checks": [
+        "Invalid registry versions, aliases, traversal, duplicate IDs, zero budgets and unknown fields fail at startup",
+        "Router status and preload require Bearer authentication",
+        "All-cold startup is healthy and exposes every registered exact model ID",
+        "Conflicting global configuration, tuning and Hub mutations return 409",
+        "Missing, unknown and path-traversal model selections fail without loading",
+        "Two distinguishable models load lazily and remain resident; exact IDs override colliding aliases",
+        "Task aliases and explicit auto default select concrete IDs and report routing",
+        "Context preview uses the resolved model's template and tokenizer",
+        "Alias streaming retains one concrete model and response identity through DONE",
+        "Identical cache namespaces isolate model state while preserving same-model prefix reuse",
+        "Router preload/unload and legacy model-load aliases manage idle residency",
+        "Four concurrent first-use requests complete with exactly one successful cold load",
+        "A checkpoint becoming unavailable fails independently while other resident models still execute",
+        "Completed requests release waiting credits and aggregate reservations stay within both budgets",
+        "Aggregate RAM pressure evicts an idle model with spare resident slots and retries within both budgets",
+        "Residency pressure evicts the least-recently-used idle model and respects the resident cap",
+        "Explicit unload refuses a busy model and automatic eviction preserves its active stream",
+        "A per-model waiting request does not occupy another model's execution slot and cancellation releases it",
+        "Cancelling the active stream releases its model lease and generation permit",
+        "Cold-load waiters are separately bounded and overflow returns 429",
+        "Cancelling one coalesced cold client preserves the surviving client and one successful load",
+        "Cancelling the final client before capacity is available abandons the unused load plan",
+        "One deadline spans a warm model-slot wait and global generation admission",
+        "A timed-out routed request releases both registry and generation queue credits",
+        "A model exceeding the shared RAM budget is rejected before residency without leaking reservations"
+      ],
+      "backend": "vulkan",
+      "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+      "fixtures": [
+        {
+          "id": "a.gguf",
+          "output": "A",
+          "layers": 1,
+          "declared_context_tokens": 32768,
+          "bytes": 113792,
+          "sha256": "371e002332e0c6c2f1ff4a960a418f5d0fad8b66d2aedec1d8d03ffde0ac9002",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "b.gguf",
+          "output": "B",
+          "layers": 1,
+          "declared_context_tokens": 32768,
+          "bytes": 113792,
+          "sha256": "13546368084338fef72e40ada19d5988b50586bf9abb285d24981d84b0651868",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "c.gguf",
+          "output": "C",
+          "layers": 1,
+          "declared_context_tokens": 32768,
+          "bytes": 113792,
+          "sha256": "77bf400a225295eccf3c1a9ac67aa73ddf1261a0b5f3c9d5fee382cdd586fcaf",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        },
+        {
+          "id": "failure.gguf",
+          "output": "D",
+          "layers": 1,
+          "declared_context_tokens": 32768,
+          "bytes": 113792,
+          "sha256": "f20c882cd7189ec70891f02929aa672743ab08bd69021bcb1c93b95b1c5ef7b3",
+          "source_sha256": "590d4f40f753f947cdd7e2750d178d092116f441e94701e010138625a478cf69"
+        }
+      ],
+      "elapsed_seconds": 60.68876122399524,
+      "pretrained_model_quality_tested": false
+    }
+  },
+  "existing_api": {
+    "source_report": "artifacts/router-next-api.json",
+    "source_report_sha256": "f54fa864d660d4f328f4319c370b79bfb1db0392528c198fd341fbbcb7085114",
+    "report": {
+      "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+      "status": "passed",
+      "checks_passed": 30,
+      "checks": [
+        "Bearer authentication is enforced",
+        "Insight is authenticated and starts with truthful empty evidence",
+        "Catalogue exposes supported complete models and excludes malformed files",
+        "Native model execution returns exact nonstreaming output and usage",
+        "Insight exposes measured completed-request tokens without prompt or model text",
+        "Exact executed prefix is reused; the final sampled but unexecuted token is excluded",
+        "Changed conversation history resets state without reusing unrelated context",
+        "Context preview uses the actual model template and tokenizer",
+        "SSE has stable response identity, exact output and requested usage=False",
+        "SSE has stable response identity, exact output and requested usage=True",
+        "Stop strings are withheld from the response",
+        "Model mismatch, unsupported decoding controls, images and oversize reservations fail before inference",
+        "Actual prompt-plus-output overflow is rejected by preview and generation before admission",
+        "Model mutations require JSON transport",
+        "Failed model replacement restores the previous model and reopens admission",
+        "Idle model switching selects a different independently loaded model",
+        "Generated XML tool call becomes an OpenAI function call with an ID and JSON arguments",
+        "Assistant tool calls and matching tool results survive the next template turn",
+        "SSE function-call delta includes its index, ID and arguments",
+        "Literal reasoning/tool tags in code remain text when no matching protocol is active",
+        "Incremental SSE preserves Unicode and literal code across generated tokens",
+        "A stop crossing generated-token boundaries is withheld without truncating prior Unicode",
+        "Completed and rejected requests leave no admission permits behind",
+        "Capacity 1 removes a disconnected queued request before admission",
+        "Capacity1 executes real independent requests, queues overflow and admits waiting work after cancellation",
+        "Capacity1 cancellation releases active and queued resources",
+        "Capacity 4 removes a disconnected queued request before admission",
+        "Capacity4 executes real independent requests, queues overflow and admits waiting work after cancellation",
+        "Capacity4 cancellation releases active and queued resources",
+        "Waiting request deadline returns504 and removes its queue entry"
+      ],
+      "elapsed_seconds": 1.3093326590023935,
+      "backend": "independent CPU runtime"
+    }
+  },
+  "existing_cli": {
+    "source_report": "artifacts/router-next-cli.json",
+    "source_report_sha256": "38df4e00d6671fedab79e40ac7671671f2cc29a0b75310eadb4d8418f65d3c89",
+    "report": {
+      "status": "passed",
+      "checks_passed": 21,
+      "checks": [
+        "Capabilities identify implemented independent backends separately from unverified target-GPU performance",
+        "Independent loader validates the actual committed GGUF and reports inspection without compute",
+        "Model-fit inspects real GGUF geometry, rejects invalid input, and never claims conversion or GPU-fit success",
+        "Model-level source/candidate logit comparison reports exact fixture parity without exporting prompts",
+        "Actual MoE CPU generation produces complete output and distinguishes output tokens from decode steps",
+        "Standard-input Unicode prompts preserve UTF-8 bytes and LF/CRLF line endings",
+        "Backend selection is explicit and never silently falls back to Strata",
+        "Prompt plus requested output must fit the configured context before generation",
+        "Empty prompts and zero output reservations are rejected",
+        "Auto without Vulkan executes CPU inference, reports its reason and uses the CPU host-state reservation",
+        "Hardware doctor remains readable on a host without a Vulkan driver",
+        "Explicit Vulkan and auto with explicit GPU settings fail instead of silently ignoring the requested configuration",
+        "Relabeling a Qwen3 fixture as qwen4exp fails mandatory architecture-metadata validation",
+        "Truncated GGUF tensor payload is rejected by the independent loader",
+        "Four independent CPU sequences execute within two worker threads with reproducible token checksums",
+        "Benchmark excludes warmup/load/tokenization and derives rates from paired measured durations and executed steps",
+        "Saved benchmark JSON exactly matches the reported samples",
+        "Invalid concurrency and warmup settings fail explicitly",
+        "Benchmark report output equal to the input checkpoint is rejected with all model bytes preserved",
+        "Benchmark report output hard-linked to the input checkpoint is rejected without modifying either path",
+        "Historical nextora-cli executable aliases the same native engine and executes generation"
+      ],
+      "checks_skipped": 0
+    }
+  },
+  "local_browser_attempt": {
+    "status": "blocked_before_page_launch",
+    "checks_passed": 0,
+    "screenshots": 0,
+    "command": "python3 scripts/validate-native-router-ui.py --binary target/release/nextora --chromium /usr/bin/chromium --output artifacts/router-next-ui.json --screenshots-dir artifacts/router-next-ui",
+    "diagnostic": "/usr/bin/chromium: exec: /usr/lib/chromium/chromium: not found (exit127)",
+    "report": "artifacts/router-next-ui.json",
+    "report_sha256": "c90f7724539f0801aa49e0c1b85167f48056f3be53cb84cbf5b8c69ce6309d4b",
+    "binary_sha256": "fcc6eacd9f75efeedbd8f401406d0a4b967b83d307fa682cfcb1701c91d96494",
+    "scope": "No rendering, interaction, page-error or overflow success can be inferred from an unavailable browser. Hosted Linux CI runs the complete final validator."
+  },
+  "scope": {
+    "managed_architecture_backends": {
+      "qwen3": [
+        "cpu",
+        "vulkan"
+      ],
+      "qwen3moe": [
+        "cpu"
+      ],
+      "minicpm5_moe": [
+        "cpu with experimental-minicpm5"
+      ]
+    },
+    "routing": "deterministic exact IDs and configured aliases filtered by explicit output ceilings and load cooldown, ranked by availability then configuration order",
+    "preview": "read-only selection snapshot; no loading, reservation or prompt tokenization",
+    "waiting_body_memory": "buffered waiting request bytes; not parsed-object or total process RSS",
+    "host_memory": "conservative planning allowances including CPU KV reallocation peaks; not total process RSS",
+    "fixture_quality": "committed untrained synthetic fixtures; Rust numerical checks use ordinary CPU execution as oracle",
+    "pretrained_model_quality_tested": false,
+    "learned_routing_tested": false,
+    "physical_gpu_performance_tested": false,
+    "local_browser_verified": false,
+    "timings_are_validation_runtime_not_performance_benchmarks": true
+  }
+}

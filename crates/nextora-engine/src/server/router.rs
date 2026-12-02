@@ -5,12 +5,13 @@
 //! permit. ManagedResources owns aggregate memory admission and its reservations
 //! live as long as the actual runtime resources, not just a catalogue entry.
 use super::*;
-use crate::runtime::{Backend, ManagedResources};
+use crate::runtime::{ManagedResources, validate_managed_model_policy};
 use serde::Deserialize;
 use std::{collections::BTreeSet, fs::File};
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WAITING_BODY_MIB: usize = 32 * 1024;
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -51,6 +52,7 @@ struct RouterConfig {
     max_loading: usize,
     #[serde(default = "default_waiters")]
     max_waiters: usize,
+    max_waiting_body_mib: Option<usize>,
     #[serde(default = "default_idle")]
     idle_timeout_secs: u64,
     #[serde(default)]
@@ -86,6 +88,12 @@ impl RouterConfig {
             (1..=4096).contains(&self.max_waiters),
             "max_waiters must be in 1..=4096"
         );
+        ensure!(
+            self.max_waiting_body_mib
+                .is_none_or(|n| (1..=MAX_WAITING_BODY_MIB).contains(&n)),
+            "max_waiting_body_mib must be in 1..=32768 when specified"
+        );
+        self.waiting_body_budget()?;
         ensure!(
             self.idle_timeout_secs <= 31_536_000,
             "idle_timeout_secs must be at most one year; 0 disables idle expiry"
@@ -148,10 +156,23 @@ impl RouterConfig {
         );
         Ok(())
     }
+
+    fn waiting_body_budget(&self) -> Result<usize> {
+        match self.max_waiting_body_mib {
+            Some(mib) => mib
+                .checked_mul(1024 * 1024)
+                .context("router waiting-body byte budget overflow"),
+            None => self
+                .max_waiters
+                .checked_mul(MAX_BODY_BYTES)
+                .context("router waiting-body byte budget overflow"),
+        }
+    }
 }
 
 struct Descriptor {
     path: PathBuf,
+    architecture: String,
     args: ServeArgs,
     pinned: bool,
 }
@@ -252,7 +273,7 @@ impl State {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct RouterError {
     pub(super) status: u16,
     pub(super) message: String,
@@ -320,67 +341,218 @@ impl Drop for WaiterGuard {
     }
 }
 
-fn resolve_choice(
-    requested: &str,
-    known: &BTreeMap<String, Descriptor>,
-    aliases: &BTreeMap<String, Vec<String>>,
-    default: Option<&str>,
-    ready: impl Fn(&str) -> bool,
-) -> Routed<(String, &'static str)> {
-    resolve_names(
-        requested,
-        |id| known.contains_key(id),
-        aliases,
-        default,
-        ready,
-    )
+/// Only an explicitly supplied, protocol-validated output limit belongs here.
+/// Omission retains the chosen model's own default. Prompt fit is checked later
+/// with that model's real template and tokenizer, never with a byte heuristic.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RouteRequirements {
+    pub(super) max_output_tokens: Option<usize>,
 }
 
+#[derive(Clone, Debug)]
+struct RouteCandidate {
+    id: String,
+    phase: Phase,
+    ctx: usize,
+    max_tokens: usize,
+    parallel: usize,
+    active_leases: usize,
+    waiters: usize,
+    retry_after: Option<Duration>,
+    configured_index: usize,
+    exclusion: Option<&'static str>,
+}
+impl RouteCandidate {
+    fn available_slots(&self) -> usize {
+        self.parallel.saturating_sub(self.active_leases)
+    }
+
+    fn can_admit_now(&self) -> bool {
+        self.phase == Phase::Ready && self.available_slots() > 0 && self.waiters == 0
+    }
+
+    fn preference(&self) -> u8 {
+        match self.phase {
+            Phase::Ready if self.can_admit_now() => 0,
+            Phase::Ready => 1,
+            Phase::Loading | Phase::WaitingCapacity => 2,
+            Phase::Unloaded | Phase::Failed => 3,
+            Phase::Evicting => 4,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RouteDecision {
+    requested: String,
+    alias: Option<String>,
+    requirements: RouteRequirements,
+    selected: Option<String>,
+    reason: &'static str,
+    candidates: Vec<RouteCandidate>,
+    error: Option<RouterError>,
+}
+impl RouteDecision {
+    fn choice(&self) -> Routed<(String, &'static str)> {
+        self.selected
+            .as_ref()
+            .map(|id| (id.clone(), self.reason))
+            .ok_or_else(|| self.error.clone().expect("unroutable decision has an error"))
+    }
+
+    fn preview(&self) -> Value {
+        let candidates = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                json!({"model":candidate.id,"state":candidate.phase.name(),
+                    "selected":self.selected.as_deref()==Some(candidate.id.as_str()),
+                    "eligible":candidate.exclusion.is_none(),
+                    "exclusion_reason":candidate.exclusion,
+                    "rank":candidate.exclusion.is_none().then_some(index + 1),
+                    "configured_index":candidate.configured_index,
+                    "ctx":candidate.ctx,"max_tokens":candidate.max_tokens,
+                    "parallel":candidate.parallel,"active_leases":candidate.active_leases,
+                    "waiters":candidate.waiters,"available_slots":candidate.available_slots(),
+                    "can_admit_now":candidate.can_admit_now() && candidate.exclusion.is_none(),
+                    "retry_after_seconds":candidate.retry_after.map(|wait|wait.as_secs_f64())})
+            })
+            .collect::<Vec<_>>();
+        json!({"schema":"nextora.router.route.v1","snapshot_only":true,
+            "prompt_fit_checked":false,"reservation_performed":false,
+            "requested_model":self.requested,"requested_output_tokens":self.requirements.max_output_tokens,
+            "alias":self.alias,"selected_model":self.selected,"reason":self.reason,
+            "routable":self.selected.is_some(),"candidates":candidates,
+            "selection_error":self.error.as_ref().map(|error|json!({"status":error.status,"message":error.message})),
+            "scope":"Selection snapshot only; loading, memory admission, template/tokenizer validation and global generation admission are performed by the actual request."})
+    }
+}
+
+/// Pure selection over a bounded snapshot. It neither starts a loader nor
+/// acquires a slot; the caller commits actual admission while holding the same
+/// registry lock. Configuration order resolves ties within each availability
+/// class, and queued clients prevent a newly arriving alias from barging.
 fn resolve_names(
     requested: &str,
-    known: impl Fn(&str) -> bool,
+    snapshot: impl Fn(&str) -> Option<RouteCandidate>,
     aliases: &BTreeMap<String, Vec<String>>,
     default: Option<&str>,
-    ready: impl Fn(&str) -> bool,
-) -> Routed<(String, &'static str)> {
+    requirements: RouteRequirements,
+) -> Routed<RouteDecision> {
     if requested.is_empty() || requested.len() > 32768 {
         return Err(RouterError::new(
             400,
             "model must be a nonempty registered ID or configured alias",
         ));
     }
+    if requirements.max_output_tokens == Some(0) {
+        return Err(RouterError::new(400, "output token limit must be positive"));
+    }
     // A real ID always wins, including an ID spelled 'auto'.
-    if known(requested) {
-        return Ok((requested.to_owned(), "explicit_model"));
+    let (alias, direct_reason, mut candidates) = if let Some(candidate) = snapshot(requested) {
+        (None, Some("explicit_model"), vec![candidate])
+    } else if let Some(ids) = aliases.get(requested) {
+        let candidates = ids
+            .iter()
+            .map(|id| {
+                snapshot(id).ok_or_else(|| {
+                    RouterError::new(500, "configured alias target is missing from the registry")
+                })
+            })
+            .collect::<Routed<Vec<_>>>()?;
+        (Some(requested.to_owned()), None, candidates)
+    } else if requested == "auto" && default.is_some() {
+        let candidate = snapshot(default.expect("checked default")).ok_or_else(|| {
+            RouterError::new(500, "configured default is missing from the registry")
+        })?;
+        (None, Some("configured_default"), vec![candidate])
+    } else {
+        return Err(RouterError::new(
+            404,
+            format!("unknown registered model or alias {requested:?}"),
+        ));
+    };
+    for (index, candidate) in candidates.iter_mut().enumerate() {
+        candidate.configured_index = index;
+        candidate.exclusion = if requirements
+            .max_output_tokens
+            .is_some_and(|limit| limit > candidate.max_tokens)
+        {
+            Some("output_limit_exceeded")
+        } else if candidate.phase == Phase::Failed
+            && candidate.retry_after.is_some_and(|wait| !wait.is_zero())
+        {
+            Some("retry_cooldown")
+        } else {
+            None
+        };
     }
-    if let Some(candidates) = aliases.get(requested) {
-        if let Some(id) = candidates.iter().find(|id| ready(id)) {
-            return Ok((id.clone(), "alias_ready_model"));
-        }
-        return Ok((candidates[0].clone(), "alias_configured_order"));
-    }
-    if requested == "auto" {
-        if let Some(id) = default {
-            return Ok((id.to_owned(), "configured_default"));
-        }
-    }
-    Err(RouterError::new(
-        404,
-        format!("unknown registered model or alias {requested:?}"),
-    ))
+    candidates.sort_by_key(|candidate| {
+        (
+            candidate.exclusion.is_some(),
+            if candidate.exclusion.is_none() {
+                candidate.preference()
+            } else {
+                0
+            },
+            candidate.configured_index,
+        )
+    });
+    let chosen = candidates.iter().find(|candidate| candidate.exclusion.is_none());
+    let (selected, reason, error) = if let Some(candidate) = chosen {
+        let reason = direct_reason.unwrap_or(match candidate.phase {
+            Phase::Ready if candidate.can_admit_now() => "alias_ready_available",
+            Phase::Ready => "alias_ready_busy",
+            Phase::Loading | Phase::WaitingCapacity => "alias_loading_model",
+            _ => "alias_configured_order",
+        });
+        (Some(candidate.id.clone()), reason, None)
+    } else if candidates
+        .iter()
+        .any(|candidate| candidate.exclusion == Some("retry_cooldown"))
+    {
+        (
+            None,
+            "retry_cooldown",
+            Some(RouterError::new(
+                503,
+                format!("no available destination for {requested:?}: compatible models are in a brief load retry cooldown"),
+            )),
+        )
+    } else {
+        (
+            None,
+            "output_limit_exceeded",
+            Some(RouterError::new(
+                400,
+                format!("requested output token limit exceeds every configured destination limit for {requested:?}"),
+            )),
+        )
+    };
+    Ok(RouteDecision {
+        requested: requested.to_owned(),
+        alias,
+        requirements,
+        selected,
+        reason,
+        candidates,
+        error,
+    })
 }
 
-fn confined_path(directory: &Path, id: &str) -> Result<PathBuf> {
+fn confined_path(directory: &Path, id: &str, options: &BackendArgs) -> Result<PathBuf> {
     let path = control::selected_path(directory, id)?;
     let source = crate::gguf::Gguf::open(&path)?;
-    ensure!(
-        source
-            .meta
-            .get("general.architecture")
-            .and_then(crate::gguf::Value::as_str)
-            == Some("qwen3"),
-        "managed model routing currently supports dense qwen3 GGUF only: {id}"
-    );
+    let architecture = source
+        .meta
+        .get("general.architecture")
+        .and_then(crate::gguf::Value::as_str)
+        .context("managed model has no general.architecture")?;
+    // Reject unsupported managed policy from the header before ordinary model,
+    // tokenizer or template construction during catalogue inspection.
+    validate_managed_model_policy(architecture, options)
+        .with_context(|| format!("managed routing policy for {id:?}"))?;
     for shard in source.shard_paths() {
         let actual = shard
             .canonicalize()
@@ -421,31 +593,8 @@ impl Router {
         let config: RouterConfig = serde_json::from_slice(&bytes).context("parse router config")?;
         config.validate()?;
         let directory = control::checked_directory(directory)?;
-        ensure!(
-            effective.backend.selected()? != Backend::Hybrid,
-            "managed routing supports CPU or resident Vulkan, not Hybrid"
-        );
-        ensure!(
-            !effective.backend.fast_math
-                && effective.backend.direct_experts != Some(true)
-                && effective.backend.kv_precision == crate::vulkan::KvPrecision::F32
-                && effective.backend.kv_placement == crate::vulkan::KvPlacement::Gpu
-                && effective.backend.kv_ram_mib.is_none(),
-            "managed routing requires standard arithmetic and F32 GPU KV; fast math, forced direct experts, compact/RAM KV and kv_ram_mib require single-model mode"
-        );
         let mut descriptors = BTreeMap::new();
         for spec in &config.models {
-            let path = confined_path(&directory, &spec.id)?;
-            let found = control::inspect_model(&directory, &path)?;
-            ensure!(
-                found.architecture == "qwen3",
-                "managed routing supports dense qwen3 only"
-            );
-            ensure!(
-                found.id == spec.id,
-                "model IDs must use their exact canonical catalogue spelling: {}",
-                found.id
-            );
             let mut args = effective.clone();
             args.ctx = spec.ctx.unwrap_or(effective.ctx);
             args.max_tokens = spec
@@ -468,10 +617,22 @@ impl Router {
                 "parallel must be in 1..=4 for {:?}",
                 spec.id
             );
+            let path = confined_path(&directory, &spec.id, &args.backend)?;
+            let found = control::inspect_model(&directory, &path)?;
+            ensure!(
+                found.id == spec.id,
+                "model IDs must use their exact canonical catalogue spelling: {}",
+                found.id
+            );
+            // Inspection reopens the source: recheck its observed architecture
+            // against the same policy in case the catalogue file changed.
+            validate_managed_model_policy(&found.architecture, &args.backend)
+                .with_context(|| format!("managed routing policy for {:?}", spec.id))?;
             descriptors.insert(
                 spec.id.clone(),
                 Descriptor {
                     path,
+                    architecture: found.architecture,
                     args,
                     pinned: spec.pinned,
                 },
@@ -484,10 +645,7 @@ impl Router {
         };
         let resources =
             ManagedResources::new(mib(config.ram_budget_mib)?, mib(config.vram_budget_mib)?)?;
-        let max_waiter_bytes = config
-            .max_waiters
-            .checked_mul(MAX_BODY_BYTES)
-            .context("router waiter byte budget overflow")?;
+        let max_waiter_bytes = config.waiting_body_budget()?;
         let entries = descriptors
             .keys()
             .map(|id| (id.clone(), Entry::new()))
@@ -522,11 +680,54 @@ impl Router {
     pub(super) fn acquire(
         self: &Arc<Self>,
         requested: &str,
+        requirements: RouteRequirements,
         stream: &TcpStream,
         deadline: Instant,
         body_bytes: usize,
     ) -> Routed<RouterLease> {
-        self.acquire_inner(requested, stream, deadline, body_bytes, true)
+        self.acquire_inner(requested, requirements, stream, deadline, body_bytes, true)
+    }
+
+    fn decision(
+        &self,
+        requested: &str,
+        requirements: RouteRequirements,
+        state: &State,
+    ) -> Routed<RouteDecision> {
+        let now = Instant::now();
+        resolve_names(
+            requested,
+            |id| {
+                let descriptor = self.descriptors.get(id)?;
+                let entry = &state.entries[id];
+                Some(RouteCandidate {
+                    id: id.to_owned(),
+                    phase: entry.phase,
+                    ctx: descriptor.args.ctx,
+                    max_tokens: descriptor.args.max_tokens,
+                    parallel: descriptor.args.parallel,
+                    active_leases: entry.active_leases,
+                    waiters: entry.waiters,
+                    retry_after: entry.retry_at.map(|at| at.saturating_duration_since(now)),
+                    configured_index: 0,
+                    exclusion: None,
+                })
+            },
+            &self.config.aliases,
+            self.config.default_model.as_deref(),
+            requirements,
+        )
+    }
+
+    pub(super) fn preview(
+        &self,
+        requested: &str,
+        requirements: RouteRequirements,
+    ) -> Routed<Value> {
+        // Read only the existing registry. Do not preflight files, acquire
+        // resources, update counters, or start/await a model load.
+        let state = self.state.lock().unwrap();
+        Ok(self.decision(requested, requirements, &state)?.preview())
     }
 
     fn make_lease(
@@ -552,6 +753,7 @@ impl Router {
     fn acquire_inner(
         self: &Arc<Self>,
         requested: &str,
+        requirements: RouteRequirements,
         stream: &TcpStream,
         deadline: Instant,
         body_bytes: usize,
@@ -569,18 +771,7 @@ impl Router {
         }
         let (id, reason, cold_start, ticket) = {
             let mut state = self.state.lock().unwrap();
-            let (id, reason) = resolve_choice(
-                requested,
-                &self.descriptors,
-                &self.config.aliases,
-                self.config.default_model.as_deref(),
-                |id| {
-                    state
-                        .entries
-                        .get(id)
-                        .is_some_and(|e| e.phase == Phase::Ready)
-                },
-            )?;
+            let (id, reason) = self.decision(requested, requirements, &state)?.choice()?;
             let descriptor = &self.descriptors[&id];
             let entry = state.entries.get_mut(&id).expect("known model");
             let cold = entry.phase != Phase::Ready;
@@ -743,7 +934,7 @@ impl Router {
         let descriptor = &self.descriptors[id];
         // Recheck confinement on every load. The managed plan then freezes its
         // mapped source; no catalogue entry retains a plan while cold.
-        let path = confined_path(&self.directory, id)?;
+        let path = confined_path(&self.directory, id, &descriptor.args.backend)?;
         ensure!(
             path == descriptor.path,
             "catalogue identity changed while the router was running"
@@ -909,7 +1100,14 @@ impl Router {
                 "preload requires an exact registered model ID",
             ));
         }
-        let lease = self.acquire_inner(id, stream, deadline, 0, false)?;
+        let lease = self.acquire_inner(
+            id,
+            RouteRequirements::default(),
+            stream,
+            deadline,
+            0,
+            false,
+        )?;
         let route = lease.route.clone();
         drop(lease);
         Ok(json!({"model":id,"loaded":true,"route":route,"router":self.snapshot()}))
@@ -962,7 +1160,9 @@ impl Router {
         self.descriptors.iter().map(|(id, descriptor)| {
             let entry = &state.entries[id];
             json!({"id":id,"object":"model","created":0,"owned_by":"local",
-                "loaded":entry.phase==Phase::Ready,"state":entry.phase.name(),"pinned":descriptor.pinned})
+                "loaded":entry.phase==Phase::Ready,"state":entry.phase.name(),"pinned":descriptor.pinned,
+                "architecture":descriptor.architecture,"context":descriptor.args.ctx,
+                "max_tokens":descriptor.args.max_tokens,"parallel":descriptor.args.parallel})
         }).collect()
     }
 
@@ -972,6 +1172,7 @@ impl Router {
         let models = self.descriptors.iter().map(|(id, descriptor)| {
             let entry = &state.entries[id];
             json!({"id":id,"state":entry.phase.name(),"loads":entry.loads,
+                "architecture":descriptor.architecture,
                 "load_attempts":entry.load_attempts,"coalesced_waiters":entry.coalesced_waiters,
                 "waiters":entry.waiters,"active_leases":entry.active_leases,
                 "pinned":descriptor.pinned,"ctx":descriptor.args.ctx,
@@ -993,9 +1194,10 @@ impl Router {
             "evictions":state.evictions,"abandoned_loads":state.abandoned_loads,
             "limits":{"max_resident_models":self.config.max_resident_models,"max_loading":1,
                 "max_waiters":self.config.max_waiters,"max_waiter_bytes":self.max_waiter_bytes,
+                "max_waiting_body_mib":self.max_waiter_bytes / (1024 * 1024),
                 "idle_timeout_secs":self.config.idle_timeout_secs},
             "memory":memory,"models":models,
-            "routing_policy":"exact ID first; configured alias prefers a resident candidate, otherwise configured order",
+            "routing_policy":"exact ID first; explicit output limit and failure cooldown filter alias candidates; ready available, ready busy, loading, cold, then evicting; configuration order breaks ties",
             "load_policy":"one coalesced loader; no generation permit while loading; request leases pin model instances",
             "configuration":"immutable until service restart",
             "waiter_byte_scope":"buffered waiting request bodies; separate from managed model RAM reservations",
@@ -1022,6 +1224,8 @@ mod tests {
             json!({"max_loading":2}),
             json!({"ram_budget_mib":0}),
             json!({"max_waiters":0}),
+            json!({"max_waiting_body_mib":0}),
+            json!({"max_waiting_body_mib":32769}),
             json!({"max_resident_models":0}),
             json!({"models":[{"id":"a.gguf"},{"id":"a.gguf"}]}),
             json!({"aliases":{"auto":["missing.gguf"]}}),
@@ -1048,61 +1252,314 @@ mod tests {
         );
     }
 
+    fn candidate(id: &str, phase: Phase) -> RouteCandidate {
+        RouteCandidate {
+            id: id.to_owned(),
+            phase,
+            ctx: 4096,
+            max_tokens: 128,
+            parallel: 1,
+            active_leases: 0,
+            waiters: 0,
+            retry_after: None,
+            configured_index: 0,
+            exclusion: None,
+        }
+    }
+
+    fn choose(
+        requested: &str,
+        models: &[RouteCandidate],
+        aliases: &BTreeMap<String, Vec<String>>,
+        default: Option<&str>,
+        max_output_tokens: Option<usize>,
+    ) -> Routed<RouteDecision> {
+        resolve_names(
+            requested,
+            |id| models.iter().find(|model| model.id == id).cloned(),
+            aliases,
+            default,
+            RouteRequirements { max_output_tokens },
+        )
+    }
+
+    fn pair_alias() -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([("auto".into(), vec!["a.gguf".into(), "b.gguf".into()])])
+    }
+
+    #[test]
+    fn router_waiting_body_limit_is_independent_and_defaults_to_count_bound() {
+        let mut config = config();
+        assert_eq!(config.waiting_body_budget().unwrap(), 32 * MAX_BODY_BYTES);
+        config.max_waiting_body_mib = Some(3);
+        config.validate().unwrap();
+        assert_eq!(config.waiting_body_budget().unwrap(), 3 * 1024 * 1024);
+        config.max_waiters = 4096;
+        assert_eq!(config.waiting_body_budget().unwrap(), 3 * 1024 * 1024);
+        config.max_waiting_body_mib = Some(usize::MAX);
+        assert!(config.waiting_body_budget().is_err());
+        config.max_waiting_body_mib = None;
+        config.max_waiters = usize::MAX;
+        assert!(config.waiting_body_budget().is_err());
+    }
+
     #[test]
     fn router_exact_ids_win_aliases_and_ready_choice_is_deterministic() {
-        let known = |id: &str| matches!(id, "a.gguf" | "b.gguf");
+        let mut models = [
+            candidate("a.gguf", Phase::Unloaded),
+            candidate("b.gguf", Phase::Ready),
+        ];
         let aliases = BTreeMap::from([
             ("a.gguf".into(), vec!["b.gguf".into()]),
             ("auto".into(), vec!["a.gguf".into(), "b.gguf".into()]),
         ]);
         assert_eq!(
-            resolve_names("a.gguf", known, &aliases, None, |_| true).unwrap(),
+            choose("a.gguf", &models, &aliases, None, None)
+                .unwrap()
+                .choice()
+                .unwrap(),
             ("a.gguf".into(), "explicit_model")
         );
         assert_eq!(
-            resolve_names("auto", known, &aliases, None, |id| id == "b.gguf")
+            choose("auto", &models, &aliases, None, None)
+                .unwrap()
+                .choice()
+                .unwrap(),
+            ("b.gguf".into(), "alias_ready_available")
+        );
+        models[0].phase = Phase::Ready;
+        assert_eq!(
+            choose("auto", &models, &aliases, None, None)
+                .unwrap()
+                .choice()
                 .unwrap()
                 .0,
-            "b.gguf"
+            "a.gguf"
         );
+        for model in &mut models {
+            model.phase = Phase::Unloaded;
+        }
         assert_eq!(
-            resolve_names("auto", known, &aliases, None, |_| true)
+            choose("auto", &models, &aliases, None, None)
+                .unwrap()
+                .choice()
                 .unwrap()
                 .0,
             "a.gguf"
         );
         assert_eq!(
-            resolve_names("auto", known, &aliases, None, |_| false)
-                .unwrap()
-                .0,
-            "a.gguf"
-        );
-        assert_eq!(
-            resolve_names("missing", known, &aliases, None, |_| true)
+            choose("missing", &models, &aliases, None, None)
                 .unwrap_err()
                 .status,
             404
         );
+        let real_auto = [candidate("auto", Phase::Unloaded)];
+        assert_eq!(
+            choose("auto", &real_auto, &aliases, None, None)
+                .unwrap()
+                .choice()
+                .unwrap(),
+            ("auto".into(), "explicit_model")
+        );
     }
 
     #[test]
-    fn router_default_only_resolves_explicit_auto() {
-        let known = |id: &str| id == "a.gguf";
-        let aliases = BTreeMap::new();
+    fn router_alias_prefers_available_slots_without_barging_past_waiters() {
+        let mut models = [
+            candidate("a.gguf", Phase::Ready),
+            candidate("b.gguf", Phase::Ready),
+        ];
+        models[0].active_leases = 1;
         assert_eq!(
-            resolve_names("auto", known, &aliases, Some("a.gguf"), |_| false)
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap()
+                .0,
+            "b.gguf"
+        );
+        models[0].active_leases = 0;
+        models[0].waiters = 1;
+        let decision = choose("auto", &models, &pair_alias(), None, None).unwrap();
+        assert_eq!(decision.choice().unwrap().0, "b.gguf");
+        let preview = decision.preview();
+        assert_eq!(preview["candidates"][1]["available_slots"], 1);
+        assert_eq!(preview["candidates"][1]["can_admit_now"], false);
+        // Both are available again: preserve configuration order even when
+        // their slot counts and observed load differ.
+        models[0].waiters = 0;
+        models[0].active_leases = 1;
+        models[0].parallel = 2;
+        assert_eq!(
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
                 .unwrap()
                 .0,
             "a.gguf"
         );
+        // An explicit ID never changes destination to borrow another slot.
+        models[0].parallel = 1;
         assert_eq!(
-            resolve_names("", known, &aliases, Some("a.gguf"), |_| false)
+            choose("a.gguf", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap(),
+            ("a.gguf".into(), "explicit_model")
+        );
+    }
+
+    #[test]
+    fn router_alias_reuses_resident_then_loading_destinations_before_cold_models() {
+        let mut models = [
+            candidate("a.gguf", Phase::Ready),
+            candidate("b.gguf", Phase::Loading),
+        ];
+        models[0].active_leases = 1;
+        assert_eq!(
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap(),
+            ("a.gguf".into(), "alias_ready_busy")
+        );
+        models[0].phase = Phase::Unloaded;
+        for phase in [Phase::Loading, Phase::WaitingCapacity] {
+            models[1].phase = phase;
+            assert_eq!(
+                choose("auto", &models, &pair_alias(), None, None)
+                    .unwrap()
+                    .choice()
+                    .unwrap(),
+                ("b.gguf".into(), "alias_loading_model")
+            );
+        }
+        models[0].phase = Phase::Evicting;
+        models[1].phase = Phase::Unloaded;
+        assert_eq!(
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap()
+                .0,
+            "b.gguf"
+        );
+    }
+
+    #[test]
+    fn router_output_limits_filter_before_loading_and_omission_keeps_model_defaults() {
+        let mut models = [
+            candidate("a.gguf", Phase::Ready),
+            candidate("b.gguf", Phase::Unloaded),
+        ];
+        models[0].max_tokens = 4;
+        models[1].max_tokens = 8;
+        let decision = choose("auto", &models, &pair_alias(), None, Some(6)).unwrap();
+        assert_eq!(decision.choice().unwrap().0, "b.gguf");
+        let preview = decision.preview();
+        assert_eq!(preview["requested_output_tokens"], 6);
+        assert_eq!(preview["candidates"][0]["rank"], 1);
+        assert_eq!(preview["candidates"][0]["configured_index"], 1);
+        assert_eq!(preview["candidates"][1]["exclusion_reason"], "output_limit_exceeded");
+        assert!(preview["candidates"][1]["rank"].is_null());
+        assert_eq!(
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap()
+                .0,
+            "a.gguf"
+        );
+        let explicit = choose("a.gguf", &models, &pair_alias(), None, Some(6)).unwrap();
+        assert_eq!(explicit.choice().unwrap_err().status, 400);
+        assert!(explicit.preview()["selected_model"].is_null());
+        assert_eq!(explicit.preview()["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            choose("auto", &models, &BTreeMap::new(), Some("a.gguf"), Some(6))
+                .unwrap()
+                .choice()
                 .unwrap_err()
                 .status,
             400
         );
         assert_eq!(
-            resolve_names("unknown", known, &aliases, Some("a.gguf"), |_| false)
+            choose("auto", &models, &pair_alias(), None, Some(0))
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn router_alias_skips_active_failure_cooldown_and_retries_after_expiry() {
+        let mut models = [
+            candidate("a.gguf", Phase::Failed),
+            candidate("b.gguf", Phase::Unloaded),
+        ];
+        models[0].retry_after = Some(Duration::from_secs(3));
+        let decision = choose("auto", &models, &pair_alias(), None, None).unwrap();
+        assert_eq!(decision.choice().unwrap().0, "b.gguf");
+        assert_eq!(decision.preview()["candidates"][1]["exclusion_reason"], "retry_cooldown");
+        let explicit = choose("a.gguf", &models, &pair_alias(), None, None).unwrap();
+        assert_eq!(explicit.choice().unwrap_err().status, 503);
+        assert_eq!(explicit.preview()["candidates"].as_array().unwrap().len(), 1);
+        models[1].phase = Phase::Failed;
+        models[1].retry_after = Some(Duration::from_secs(1));
+        let unavailable = choose("auto", &models, &pair_alias(), None, None).unwrap();
+        assert_eq!(unavailable.choice().unwrap_err().status, 503);
+        assert_eq!(unavailable.preview()["routable"], false);
+        assert_eq!(unavailable.preview()["selection_error"]["status"], 503);
+        models[0].retry_after = Some(Duration::ZERO);
+        assert_eq!(
+            choose("auto", &models, &pair_alias(), None, None)
+                .unwrap()
+                .choice()
+                .unwrap()
+                .0,
+            "a.gguf"
+        );
+    }
+
+    #[test]
+    fn router_preview_explicitly_reports_selection_scope() {
+        let models = [
+            candidate("a.gguf", Phase::Unloaded),
+            candidate("b.gguf", Phase::Loading),
+        ];
+        let preview = choose("auto", &models, &pair_alias(), None, Some(4))
+            .unwrap()
+            .preview();
+        assert_eq!(preview["schema"], "nextora.router.route.v1");
+        assert_eq!(preview["snapshot_only"], true);
+        assert_eq!(preview["prompt_fit_checked"], false);
+        assert_eq!(preview["reservation_performed"], false);
+        assert_eq!(preview["alias"], "auto");
+        assert_eq!(preview["selected_model"], "b.gguf");
+        assert_eq!(preview["routable"], true);
+        assert!(preview["selection_error"].is_null());
+        assert_eq!(preview["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(preview["candidates"][0]["can_admit_now"], false);
+    }
+
+    #[test]
+    fn router_default_only_resolves_explicit_auto() {
+        let models = [candidate("a.gguf", Phase::Unloaded)];
+        let aliases = BTreeMap::new();
+        assert_eq!(
+            choose("auto", &models, &aliases, Some("a.gguf"), None)
+                .unwrap()
+                .choice()
+                .unwrap(),
+            ("a.gguf".into(), "configured_default")
+        );
+        assert_eq!(
+            choose("", &models, &aliases, Some("a.gguf"), None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            choose("unknown", &models, &aliases, Some("a.gguf"), None)
                 .unwrap_err()
                 .status,
             404
@@ -1110,16 +1567,34 @@ mod tests {
     }
 
     #[test]
-    fn router_catalogue_rejects_native_moe_before_managed_loading() {
+    fn router_checks_managed_policy_before_catalogue_model_inspection() {
+        #[derive(clap::Parser)]
+        struct PolicyArgs {
+            #[command(flatten)]
+            backend: BackendArgs,
+        }
+        let cpu = <PolicyArgs as clap::Parser>::try_parse_from([
+            "router-policy-test", "--backend", "cpu",
+        ]).unwrap().backend;
+        let vulkan = <PolicyArgs as clap::Parser>::try_parse_from([
+            "router-policy-test", "--backend", "vulkan",
+        ]).unwrap().backend;
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
             .canonicalize()
             .unwrap();
-        assert!(confined_path(&fixtures, "tiny-qwen3.gguf").is_ok());
-        let error = confined_path(&fixtures, "tiny-qwen3moe.gguf").unwrap_err();
-        assert!(error.to_string().contains("dense qwen3"));
-        assert!(confined_path(&fixtures, "../fixtures/tiny-qwen3.gguf").is_err());
-        // The restriction belongs to the managed router, not the native engine.
+        assert!(confined_path(&fixtures, "tiny-qwen3.gguf", &cpu).is_ok());
+        assert!(confined_path(&fixtures, "tiny-qwen3.gguf", &vulkan).is_ok());
+        assert!(confined_path(&fixtures, "tiny-qwen3moe.gguf", &cpu).is_ok());
+        let rejected = confined_path(&fixtures, "tiny-qwen3moe.gguf", &vulkan).unwrap_err();
+        assert!(format!("{rejected:#}").contains("requires CPU"));
+        let mut forbidden_cache = cpu.clone();
+        forbidden_cache.expert_ram_mib = Some(64);
+        let rejected = confined_path(&fixtures, "tiny-qwen3.gguf", &forbidden_cache).unwrap_err();
+        assert!(format!("{rejected:#}").contains("no owned expert cache"));
+        assert!(confined_path(&fixtures, "../fixtures/tiny-qwen3.gguf", &cpu).is_err());
+        // Native MoE remains valid; only its unsupported managed GPU policy
+        // was rejected above, without performing ordinary model inspection.
         let source =
             Arc::new(crate::gguf::Gguf::open(&fixtures.join("tiny-qwen3moe.gguf")).unwrap());
         assert!(crate::model::Model::load(source, 8).is_ok());

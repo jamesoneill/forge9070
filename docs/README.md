@@ -9,6 +9,7 @@ Start with the [Nextora launch page](../site/index.html), [rename/compatibility 
 | --- | --- |
 | [Windows quick start](WINDOWS.md) | Build on Windows, open the configuration UI, repair common startup errors |
 | [Native engine](NATIVE-ENGINE.md) | Independent Rust engine, configuration UI, model discovery, API, Windows and WSL |
+| [On-demand model router](MODEL-ROUTER.md) | Shared model residency, CPU/Vulkan compatibility, alias selection, route previews and registry controls |
 | [Nextora Insight](INSIGHT.md) | Read-only hardware assessment, benchmark-backed advice, and measured upgrade decisions |
 | [Model-level quality gates](MODEL-QUALITY.md) | Compare real model logits and token decisions against source checkpoints |
 | [Offline GGUF quantizer](OFFLINE-QUANT.md) | Conservative single-file Q4_0/Q8_0 export with per-tensor error gates |

@@ -3,7 +3,10 @@
 Nextora's optional router mode serves a registered set of local models through
 one HTTP endpoint. A request can select an exact model ID or a configured task
 alias. Models load when first requested and remain resident while useful, within
-the configured memory and residency limits.
+the configured memory and residency limits. A registry can contain up to 1,024
+models; `max_resident_models` and memory admission independently limit how many
+stay loaded. The registry limit is a configuration bound, not a claim that
+1,024 models fit in memory or have been benchmarked together.
 
 This first implementation uses deterministic routing. It does not infer task
 quality from a model's self-reported confidence, train a router, or download
@@ -13,9 +16,16 @@ and from the target/drafter relationship in speculative decoding.
 
 ## Compatibility
 
-Managed multi-model residency initially supports **dense `qwen3` checkpoints on
-the CPU or native Vulkan backend**. The normal single-model mode retains its
-existing architecture support. A filename containing “Qwen” or the `.gguf`
+Managed multi-model residency supports these checked architecture/backend pairs:
+
+| GGUF architecture | Managed CPU | Managed Vulkan |
+|---|---|---|
+| Dense `qwen3` | Supported | Supported |
+| `qwen3moe` | Supported | Not supported by the shared-device managed path |
+| `minicpm5_moe` | Requires an `experimental-minicpm5` build | Not supported by the shared-device managed path |
+
+The normal single-model mode retains its existing architecture support.
+A filename containing “Qwen” or the `.gguf`
 extension does not establish compatibility: Nextora still checks the complete
 checkpoint, tensor geometry, tokenizer and template.
 
@@ -30,6 +40,15 @@ The managed path currently requires standard arithmetic and F32 KV storage on
 the GPU for Vulkan models. Fast math, direct-expert overrides, compact KV, RAM
 KV and the diagnostic hybrid backend remain single-model options. This keeps
 the initial shared-device policy consistent across resident models.
+
+Managed CPU MoE execution reads every selected expert from the mapped checkpoint
+and uses **no owned expert cache**. Omit `--expert-ram-mib` or set it to `0`;
+a positive value is rejected because that cache is not part of this managed
+reservation policy. CPU scratch planning includes routed and shared FFN widths,
+routing vectors, MiniCPM5's attention gate, and allocation-growth peaks.
+Managed `auto` selects CPU for the CPU-only families before hardware discovery
+or shared-adapter reuse. Explicit GPU options remain binding, so an incompatible
+`--device`, `--vram-mib` or `--allow-software-vulkan` request returns an error.
 
 ## Start the router
 
@@ -47,6 +66,7 @@ Create `router.json`:
   "max_resident_models": 3,
   "max_loading": 1,
   "max_waiters": 32,
+  "max_waiting_body_mib": 64,
   "idle_timeout_secs": 300,
   "default_model": "general-small.gguf",
   "models": [
@@ -107,11 +127,21 @@ not automatically restored in router mode, and startup does not rewrite that
 profile.
 
 The browser console shows registered models, residency and memory reservations,
-with **Preload** and **Unload** controls. Its **Model or task** selector can start
+with **Preload**, **Unload** and **Use in chat** controls. Search by model ID or
+task alias, filter by residency state, and navigate pages of at most 25 models.
+Each model displays its architecture, context/output limits, request slots,
+active/waiting requests, reservations, and available load/error information.
+Polling preserves filters, the current page, and keyboard focus on retained
+rows. Active leases and waiting requests disable idle unload.
+
+The **Model or task** selector can start
 a chat while the chosen model is cold. After an alias resolves, subsequent turns
 use the concrete model displayed beside that alias. Changing the selection or
 using **Clear chat** clears conversation history and allows the alias to resolve
-again.
+again. Before resolution, the chat output control accepts up to the largest
+candidate ceiling so the router can choose a compatible destination. After
+resolution, the concrete model's own ceiling applies; server-side selection and
+context admission remain authoritative.
 
 ### Configuration fields
 
@@ -123,10 +153,11 @@ again.
 | `max_resident_models` | Maximum simultaneously resident models; default `2`. |
 | `max_loading` | Maximum concurrent loads; this version requires `1`. |
 | `max_waiters` | Bound on requests waiting for model availability; default `32`. |
+| `max_waiting_body_mib` | Optional independent buffered waiting-body limit, from `1` to `32768` MiB. Omission derives `max_waiters × 8 MiB`. This is not total parsed-object or process memory. |
 | `idle_timeout_secs` | Idle eviction policy; default `300` seconds, with `0` disabling time-based expiry. |
 | `models` | Registered exact catalogue IDs and optional per-model configuration. |
 | `models[].ctx` | Context capacity, inherited from service settings if omitted. |
-| `models[].max_tokens` | Default output limit; when omitted, inherit the service limit clamped below that model's context capacity. |
+| `models[].max_tokens` | Per-request output ceiling. Omitted request limits use the smaller of this ceiling and `1024`. If absent from model configuration, inherit the service limit clamped below that model's context capacity. |
 | `models[].parallel` | Per-model request-state/admission limit, inherited if omitted. |
 | `models[].pinned` | Keep a loaded model resident during automatic eviction; default `false`. |
 | `aliases` | Names mapped to ordered lists of registered exact model IDs. |
@@ -137,21 +168,37 @@ catalogue IDs, not arbitrary request-supplied filesystem paths or URLs. Alias
 targets must be registered models. Missing and unsupported models are errors.
 If a CLI argument or saved service profile also specifies a nonzero Vulkan
 allocation cap, it must agree with the router's explicit GPU budget. All
-resident models use the selected shared backend policy and GPU adapter.
+resident models use the selected shared backend policy. Compatible Vulkan
+models share the chosen GPU adapter; supported CPU-only families can use CPU
+under a compatible `auto` policy.
 
 ## Request selection
 
-An exact registered ID always selects that model. An alias prefers a ready
-model among its configured destinations; otherwise it uses the configured
-order. Exact IDs take precedence over aliases. The client must still provide a
+An exact registered ID always refers to that model. Exact IDs take precedence
+over aliases, including an ID named `auto`. The client must still provide a
 nonempty `model` field. `auto` is an explicit alias/default selection mechanism,
 not a semantic prompt classifier.
 
-This first routing policy uses readiness and configuration order. It does not
-inspect task meaning, tool support or tokenised context when choosing an alias
-destination. Request syntax is validated before routing; template, tokenizer
-and context checks run against the selected model afterward. If those checks
-fail, the request returns an error instead of silently trying another model.
+An alias excludes destinations whose configured output ceiling cannot satisfy
+an **explicit** `max_tokens` or `max_completion_tokens`, and destinations in an
+active failed-load retry cooldown. Among eligible destinations it prefers:
+
+1. Ready models with a free request slot and no earlier model waiters.
+2. Ready models whose slots are full or whose earlier waiters take precedence.
+3. Models already loading or waiting for residency/memory capacity.
+4. Unloaded models, or failed models whose retry cooldown has expired.
+5. Models completing eviction.
+
+Configuration order breaks ties within each group. Omitted output limits do not
+filter candidates using a fabricated global default: the selected model's own
+default applies. Exact/default destinations never redirect; an incompatible
+explicit output limit returns `400`, and an active retry cooldown returns `503`.
+
+Selection does not infer task meaning or compare generated-answer quality.
+Request syntax is validated before routing; template, tokenizer and complete
+prompt-plus-output context checks run against the selected model afterward.
+Those checks can still return an error. There is no token-count guess based on
+prompt bytes, and no silent model switch after request preparation begins.
 
 ```json
 {
@@ -177,12 +224,37 @@ identical prompts or identical `cache_salt` values do not permit reuse across
 models. Clients should retain the chosen concrete model for conversation
 affinity when consistency across turns is required.
 
+### Explain a route without loading
+
+`POST /api/router/resolve` accepts a registered ID or alias and optional explicit
+output limits:
+
+```json
+{"model":"code","max_completion_tokens":256}
+```
+
+The authenticated JSON endpoint returns a `nextora.router.route.v1` snapshot
+with the selected model, decision reason, and ranked candidate details. These
+include slot availability, existing waiters, context/output limits, retry timing,
+and exclusion reasons. It does not load models, acquire slots, update counters,
+reserve memory, or tokenize a prompt. Its `snapshot_only`,
+`reservation_performed` and `prompt_fit_checked` fields state those boundaries.
+
+A known selection with no eligible candidate returns HTTP `200` with
+`routable:false`, `selected_model:null`, and a `selection_error` describing the
+error a request would receive. Malformed fields return `400`; an unknown model
+or alias returns `404`. Only `model`, `max_tokens` and `max_completion_tokens`
+are accepted; both limit spellings must agree if present. Availability can
+change after the preview, so the actual request repeats selection and admission.
+
 ## Loading, eviction and cancellation
 
 Concurrent requests for the same cold model join one loading operation. The
 loader runs outside the active-generation slots. Requests waiting for a model
-are bounded separately from the existing FIFO generation queue, and a single
-waiting deadline covers model availability and execution admission.
+have independent count and buffered-body-byte limits, separate from the existing
+FIFO generation queue. Either exhausted limit returns `429` before a new wait
+or load is admitted. Cancellation and deadlines return that waiter's credits.
+A single waiting deadline covers model availability and execution admission.
 
 A request lease protects its model during prompt preparation, waiting for
 generation capacity and streaming. Automatic eviction chooses eligible idle
@@ -254,6 +326,7 @@ All API routes use the existing Bearer-key and same-origin checks.
 | `GET /v1/models` | Lists registered model IDs and residency states. |
 | `GET /v1/status` | Includes the router snapshot alongside global admission information. |
 | `GET /api/router/status` | Router totals and per-model states, load attempts/results, waiting clients, active leases and errors. |
+| `POST /api/router/resolve` | Read-only selection diagnostics for a model/alias and optional explicit output limit; no model load or memory admission. |
 | `POST /api/router/preload` | Load a registered model with body `{"model":"general-small.gguf"}`. |
 | `POST /api/router/unload` | Unload an idle registered model using the same body shape. |
 | `POST /api/models/load` | Alias of router preload while router mode is enabled. |
@@ -301,9 +374,38 @@ unload refusal for busy models, load failure isolation, cancellation and
 deadline accounting, stream identity and authentication. Read the produced
 report for checks that actually ran; this document does not claim a test run.
 
+The additional policy harness exercises read-only previews, shared token-limit
+validation, busy-model avoidance, failure cooldowns, and independent waiting
+count/body budgets against the actual service:
+
+```bash
+python3 scripts/validate-native-router-policy.py \
+  --binary target/release/nextora --backend cpu \
+  --output artifacts/native-router-policy.json
+```
+
+Run it with `--backend vulkan` under the same explicit software-Vulkan setup for
+GPU control-path evidence. Mixed CPU architecture serving has a separate gate:
+
+```bash
+python3 scripts/validate-managed-router-models.py \
+  --binary target/release/nextora \
+  --output artifacts/managed-router-models.json
+```
+
+The default build must demonstrate MiniCPM5 rejection. An all-feature binary
+executes the MiniCPM5 cases; adding `--require-minicpm5` fails if that feature
+was not compiled. Managed-runtime Rust tests compare ordinary and managed CPU
+numerics, sequence ownership, slot limits, and reservation lifetimes. The HTTP
+harness covers aliases, context/cache isolation, eviction/reload, and complete
+resource release. None of these untrained fixtures establishes pretrained
+language quality or physical-device throughput.
+
 The browser harness separately exercises the embedded router panel, task
 selector, streamed chat, conversation affinity, preload/unload controls and
-desktop/mobile layout against an actual local CPU service:
+desktop/mobile layout against an actual local CPU service. It registers 35
+synthetic models to exercise search, alias membership, state filters, paging,
+focus preservation, later-page operations, and active/waiting unload protection:
 
 ```bash
 python3 scripts/validate-native-router-ui.py \

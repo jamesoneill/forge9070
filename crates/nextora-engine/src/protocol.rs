@@ -192,6 +192,28 @@ fn name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
 }
 
+/// Read an explicitly requested output limit without substituting a model's
+/// default. Routing uses this before selecting a model; request preparation
+/// applies the selected model's cap and default afterward.
+pub(crate) fn explicit_output_limit(v: &Value, max_output: usize) -> Result<Option<usize>> {
+    let value = match (v.get("max_tokens"), v.get("max_completion_tokens")) {
+        (Some(a), Some(b)) => {
+            ensure!(a == b, "max_tokens and max_completion_tokens disagree");
+            a
+        }
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => return Ok(None),
+    };
+    let tokens = usize::try_from(
+        value.as_u64().context("token limit must be a positive integer")?,
+    )?;
+    ensure!(
+        tokens > 0 && tokens <= max_output,
+        "token limit must be in 1..={max_output}"
+    );
+    Ok(Some(tokens))
+}
+
 impl ChatRequest {
     pub fn parse(v: &Value, max_output: usize) -> Result<Self> {
         let object = v.as_object().context("request must be a JSON object")?;
@@ -366,18 +388,7 @@ impl ChatRequest {
                 ),
             }
         }
-        let reserve = match (v.get("max_tokens"), v.get("max_completion_tokens")) {
-            (Some(a), Some(b)) => {
-                ensure!(a == b, "max_tokens and max_completion_tokens disagree");
-                a.as_u64()
-                    .context("token limit must be a positive integer")?
-            }
-            (Some(a), None) | (None, Some(a)) => a
-                .as_u64()
-                .context("token limit must be a positive integer")?,
-            _ => max_output.min(1024) as u64,
-        };
-        let max_tokens = usize::try_from(reserve)?;
+        let max_tokens = explicit_output_limit(v, max_output)?.unwrap_or(max_output.min(1024));
         ensure!(
             max_tokens > 0 && max_tokens <= max_output,
             "token limit must be in 1..={max_output}"
