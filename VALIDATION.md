@@ -1,5 +1,27 @@
 # Nextora validation record
 
+## Native specialist integration, 3 December 2026
+
+The combined implementation passes **291 default** and **309 all-feature Rust
+tests**, **36 focused CPU HTTP/CLI checks** and **six Olmicro converter checks**.
+Native routing, explicit context compaction and summarization, DR-Tulu2 tool
+round trips, true trained-head MTP, Olmicro base continuation and fixed-loop
+Inkling/NVFP4 execution are covered by independent synthetic fixtures.
+
+Separately executed pinned-header checks accept T-Decision's 285 tensors and all
+256 New256 labels (768 exact prompt-boundary extensions), DR-Tulu2's 378 tensors,
+and Inkling's 744 tensors including 40 NVFP4 tensors. These checks do not load
+pretrained tensor payloads. MTP matches 12 ordinary greedy tokens; this fixture
+accepts no draft tokens, so the result is rejection/rollback correctness, not a
+speedup. Controlled unit tests cover accepted-prefix cases.
+
+See the [combined commands, source hashes and limits](docs/validation/native-local-ai-2026-12-03.json)
+and [feature guides](docs/README.md). Olmicro and Inkling are CPU paths; MTP is an
+experimental CPU/hybrid CLI path. This local run had no Vulkan driver and makes
+no physical RX 9070 XT, Windows/WSL2, ROCm, pretrained quality or consumer-VRAM fit
+claim. Hosted Windows/Linux and software Vulkan results belong to the exact
+[PR revision's checks](https://github.com/jamesoneill/forge9070/pull/34/checks).
+
 ## On-demand model routing, 2 December 2026
 
 The optional router now supports registered dense Qwen3 CPU/Vulkan models with

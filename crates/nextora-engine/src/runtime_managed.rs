@@ -1,4 +1,4 @@
-//! Process-local admission for a bounded cache of dense Qwen3 runtimes.
+//! Process-local admission for a bounded cache of native dense runtimes.
 //! Host bytes are conservative planning allowances, not measured RSS or an OS
 //! reservation. Shared Vulkan buffer allocations retain their existing hard cap.
 use super::*;
@@ -60,7 +60,7 @@ impl ManagedPlan {
             "host_reserve_bytes":self.host_reserve_bytes,"device_reserve_bytes":self.device_reserve_bytes,
             "gpu_plan":self.gpu_plan,"host_measurement":"planned_allowance_not_process_rss",
             "native_host_plan_available_bytes_is_planning_allowance":true,
-            "policy":"dense_qwen3_all_promised_states_and_load_peak"})
+            "policy":"native_dense_all_promised_states_and_load_peak"})
     }
 }
 
@@ -200,7 +200,7 @@ impl ManagedResources {
         );
         ensure!(
             options.selected()? != Backend::Hybrid,
-            "managed residency supports dense qwen3 CPU or Vulkan; hybrid remains available in single-model mode"
+            "managed residency supports CPU or resident Vulkan; hybrid remains available in single-model mode"
         );
         ensure!(
             !options.fast_math
@@ -213,19 +213,15 @@ impl ManagedResources {
         let initial_stamp = SourceStamp::read(path)?;
         let source = Arc::new(Gguf::open(&initial_stamp.canonical)?);
         initial_stamp.validate()?;
-        ensure!(
-            source
-                .meta
-                .get("general.architecture")
-                .and_then(GgufValue::as_str)
-                == Some("qwen3"),
-            "managed residency currently supports dense qwen3 only; other architectures remain available in single-model mode"
-        );
+        let architecture = source.meta.get("general.architecture")
+            .and_then(GgufValue::as_str).context("managed model has no architecture")?;
+        ensure!(matches!(architecture, "qwen3" | "qwen35"),
+            "managed residency supports dense qwen3 and qwen35; other architectures remain available in single-model mode");
         let checked = Model::load(Arc::clone(&source), context)?;
         let config = checked.config().clone();
         ensure!(
             config.expert_count == 0,
-            "managed residency requires a dense qwen3 checkpoint"
+            "managed residency requires a dense checkpoint"
         );
         drop(checked);
         let mut stamps = source
@@ -256,7 +252,7 @@ impl ManagedResources {
                 }
             }
         }
-        let mut resolved = effective.resolve_for_architecture("qwen3")?;
+        let mut resolved = effective.resolve_for_architecture(architecture)?;
         let backend = resolved.selection.selected;
         ensure!(
             matches!(backend, Backend::Cpu | Backend::Vulkan),
@@ -507,7 +503,7 @@ impl ManagedResources {
                 "host_headroom_policy":"MemAvailable must cover all admitted host reservations, the incoming plan and largest OS margin; already live allocations are intentionally counted conservatively again",
                 "os_margin_bytes":state.os_margins.last_key_value().map_or(0, |(&margin, _)| margin),
                 "device_measurement":"one_shared_owned_allocation_counter; physical_free_memory_is_only_a_snapshot",
-                "policy":"dense_qwen3_checked_aggregate_reservations"})
+                "policy":"native_dense_checked_aggregate_reservations"})
             }
             Err(_) => json!({"error":"managed resources lock poisoned"}),
         }
@@ -580,8 +576,13 @@ fn host_reserve(
         + t * 32
         + c.block_count as u128 * 24 * 4096
         + c.head_dim as u128 * 32 * 4;
+    let decision = if source.meta.get("qwen35.attention.causal")
+        .is_some_and(|v| v.as_bool() == Some(false) || v.as_u64() == Some(0)) {
+        crate::qwen35::decision::workspace_bytes(c, c.context_length)? as u128
+    } else { 0 };
     let state =
-        ((64 * MIB as u128 + kv + scratch) * slots as u128).max(native.state_reserve_bytes as u128);
+        ((64 * MIB as u128 + kv + scratch) * slots as u128).max(native.state_reserve_bytes as u128)
+        .checked_add(decision * slots as u128).context("managed decision state overflow")?;
     let buffers = gpu.map_or(0, |p| p.host_buffer_reserve_bytes) as u128
         + gpu.map_or(0, |p| p.device_local_host_charge_bytes) as u128;
     let total = model

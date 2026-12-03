@@ -1,0 +1,2 @@
+# Preserve the exact upstream bytes used by source SHA-256 checks on every OS.
+* -text

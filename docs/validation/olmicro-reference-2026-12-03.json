@@ -1,0 +1,65 @@
+{
+  "source_model": "allenai/olmicro-275m-base",
+  "source_revision": "04437a6ce781aa9fbd3063f74d372cf7e1999c06",
+  "reference_source_sha256": {
+    "configuration_olmicro.py": "c02d1b5b3c9981464e3e35fe146f297cbf43be3c5406fa7858d645e648bac966",
+    "modeling_olmicro.py": "52ca5783cbb2e2d0889dc0b09ab3629d83df81fb70b0f0da3d207f28112a06b1"
+  },
+  "torch_version": "2.11.0+cpu",
+  "transformers_version": "5.12.1",
+  "numpy_version": "2.5.5",
+  "reference_device": "cpu",
+  "fast_linear_attention": false,
+  "scope": "Pinned HF reference vs independent NumPy full-sequence synthetic equations; native Rust tests consume the same goldens",
+  "pretrained_weights_used": false,
+  "pretrained_quality_verified": false,
+  "physical_gpu_tested": false,
+  "passed": true,
+  "results": [
+    {
+      "stored_dtype": "F32",
+      "compute_dtype": "float32",
+      "tokens": 8,
+      "max_abs_errors": {
+        "full_logits": 1.0437131571922054e-06,
+        "full_hidden": 4.529466772706936e-06,
+        "cached_decode_logits": 7.360619901364274e-07,
+        "cached_chunk_logits": 1.3100541266519716e-06,
+        "layer_0_recurrent": 3.877459886503232e-08,
+        "layer_1_recurrent": 5.07617106213637e-08,
+        "layer_3_recurrent": 4.483439072777706e-08
+      },
+      "passed": true
+    },
+    {
+      "stored_dtype": "F16",
+      "compute_dtype": "float32",
+      "tokens": 8,
+      "max_abs_errors": {
+        "full_logits": 5.60165941632107e-07,
+        "full_hidden": 1.7842706055426483e-06,
+        "cached_decode_logits": 6.297907707564221e-07,
+        "cached_chunk_logits": 7.074180400357122e-07,
+        "layer_0_recurrent": 3.3697102462537654e-08,
+        "layer_1_recurrent": 4.6766016741431327e-08,
+        "layer_3_recurrent": 3.305054491198334e-08
+      },
+      "passed": true
+    },
+    {
+      "stored_dtype": "BF16",
+      "compute_dtype": "float32",
+      "tokens": 8,
+      "max_abs_errors": {
+        "full_logits": 5.282970340914073e-07,
+        "full_hidden": 2.540187009784922e-06,
+        "cached_decode_logits": 6.090488517962456e-07,
+        "cached_chunk_logits": 3.5852252708301613e-07,
+        "layer_0_recurrent": 3.371460799428405e-08,
+        "layer_1_recurrent": 4.90376462769504e-08,
+        "layer_3_recurrent": 4.48874979130931e-08
+      },
+      "passed": true
+    }
+  ]
+}

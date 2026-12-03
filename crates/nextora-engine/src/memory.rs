@@ -76,6 +76,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
     let mut kv_per_token = 0u64;
     let mut index_per_token = 0u64;
     let mut recurrent_layers = 0u64;
+    let mut paired_projection_rows = 0u64;
     let mut ram_kv_per_token = 0u64;
     let mut ram_layer_rows = std::collections::BTreeMap::<u64, u64>::new();
     let main_layers = if arch == "qwen35" {
@@ -89,7 +90,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         let kind = layer_tensor(name);
         if matches!(
             kind,
-            Some("ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight")
+            Some("ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_gate_up_exps.weight" | "ffn_down_exps.weight")
         ) {
             experts = experts
                 .checked_add(bytes)
@@ -131,10 +132,18 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
                 .checked_add(t.dims[1].checked_mul(5).context("indexer width overflow")?)
                 .context("indexer total overflow")?;
         }
-        if kind == Some("attn_qkv.weight") {
+        if kind == Some("attn_qkv.weight")
+            || (arch == "qwen35" && kind == Some("attn_qkv_gate.weight"))
+            || (arch == "olmicro" && kind == Some("ssm_q.weight")) {
             recurrent_layers = recurrent_layers
                 .checked_add(1)
                 .context("recurrent layer count overflow")?;
+        }
+        if arch == "qwen35" && matches!(kind, Some("attn_qkv_gate.weight" | "ssm_beta_alpha.weight")) {
+            ensure!(t.dims.len() == 2 && t.dims[1] > 0, "{name}: invalid concatenated projection dimensions");
+            // One scratch vector is reused by both row-concatenated projections
+            // and every recurrent layer, independently for each live request.
+            paired_projection_rows = paired_projection_rows.max(t.dims[1]);
         }
     }
     let get = |suffix: &str| -> Result<u128> {
@@ -176,12 +185,16 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
     let ram_overlap = ram_layer_rows.values().copied().max().unwrap_or(0)
         .checked_mul(old_capacity as u64).context("RAM context growth overflow")?;
     let ram_peak = ram_payload.checked_add(ram_overlap).context("RAM context peak overflow")?;
-    let per_sequence = if host_state {
+    let per_sequence = if arch == "inkling2_loop" {
+        ensure!(host_state, "Inkling currently requires CPU sequence state");
+        crate::inkling::Geometry::parse(source, context)?.state_reserve_bytes()? as u128
+    } else if host_state {
         let attention = (kv_per_token as u128)
             .checked_add(index_per_token as u128)
             .context("attention reserve overflow")?;
         product(&[attention, context as u128, 2])?
             .checked_add(product(&[recurrent_per_layer, recurrent_layers as u128])?)
+            .and_then(|n| n.checked_add(paired_projection_rows as u128 * 4))
             .and_then(|n| n.checked_add(64 * 1024 * 1024))
             .context("sequence memory reserve overflow")?
     } else {
@@ -655,6 +668,34 @@ mod tests {
         let with_mtp = plan_available(&g, 32768, 2, true, None, 0, 8*GIB).unwrap();
         assert_eq!(reference.state_reserve_bytes, with_mtp.state_reserve_bytes);
         assert!(with_mtp.dense_page_allowance_bytes > reference.dense_page_allowance_bytes);
+    }
+
+    #[test]
+    fn olmicro_separate_projections_reserve_recurrence_and_only_full_attention_kv() {
+        let g = Gguf::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-olmicro.gguf")).unwrap();
+        let planned = plan_available(&g, 64, 2, true, Some(0), 0, GIB).unwrap();
+        // Two attention layers, K+V each six floats. Three GDN layers keep
+        // two working states plus one prompt-rollback snapshot; conservative
+        // convolution reserve includes the incoming tap as in other hybrids.
+        let attention = 2 * 2 * 6 * 4 * 64 * 2;
+        let recurrent = 3 * (8 * 3 * 4 * 3 + (2 * 2 * 3 + 8) * 4 * 4 * 3);
+        assert_eq!(planned.state_reserve_bytes, 2 * (64 * MIB + attention + recurrent));
+        assert_eq!(planned.routed_expert_payload_bytes, 0);
+    }
+
+    #[test]
+    fn qwen35_concatenated_projections_reserve_all_recurrence_and_one_scratch_vector() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let separate = Gguf::open(path.join("tiny-qwen35.gguf")).unwrap();
+        let fused = Gguf::open(path.join("tiny-qwen35-fused.gguf")).unwrap();
+        for slots in [1, 4] {
+            let plan = |g| plan_available(g, 64, slots, true, Some(0), 0, GIB).unwrap();
+            let separate = plan(&separate);
+            let fused = plan(&fused);
+            assert_eq!(fused.dense_page_allowance_bytes, separate.dense_page_allowance_bytes);
+            assert_eq!(fused.state_reserve_bytes, separate.state_reserve_bytes + 24 * 4 * slots as u64);
+        }
     }
 
 }

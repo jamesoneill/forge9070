@@ -55,7 +55,9 @@ function createNextoraChat(state, api, requireKey) {
       invalidatePreview();
     }
     const routedModels = state.status?.router?.models || [];
+    const decision = state.status?.router?.decision;
     const targets = resolvedModel ? [resolvedModel] : routedModels.some(item => item.id === model) ? [model] : state.status?.router?.aliases?.[model] ||
+      (decision?.alias === model ? [...decision.routes.map(route => route.model), decision.fallback] : null) ||
       (model === 'auto' && state.status?.router?.default_model ? [state.status.router.default_model] : [model]);
     const caps = routedModels.filter(item => targets.includes(item.id)).map(item => item.max_tokens).filter(Number.isFinite);
     const maximum = caps.length ? Math.min(...caps) : state.config?.settings?.max_tokens || 128;

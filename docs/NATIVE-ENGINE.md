@@ -7,6 +7,10 @@ text paths. The HTTP catalogue admits validated dense and MoE checkpoints.
 The `qwen35` adapter initially supports CPU and hybrid execution; resident
 Vulkan execution remains specific to the other implemented families.
 
+The [DR-Tulu2 research profile](DR-TULU2.md) documents its pinned Qwen3.5
+template, reasoning/tool loop and bounded CPU specialist settings, with separate
+header, synthetic execution and pretrained-validation scopes.
+
 The [experimental performance lab](PERFORMANCE-LAB.md) adds opt-in MiniCPM5 MoE,
 sparse QSA attention, prompt-lookup and learned DSpark reference execution.
 MiniCPM5 requires its build feature and supports CPU/hybrid. Automatic backend

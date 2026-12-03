@@ -31,11 +31,26 @@ fn default_idle() -> u64 {
 #[serde(deny_unknown_fields)]
 struct ModelSpec {
     id: String,
+    /// An individual CPU specialist can share a router with a Vulkan model.
+    #[serde(default)]
+    backend: Option<ModelBackend>,
     ctx: Option<usize>,
     max_tokens: Option<usize>,
     parallel: Option<usize>,
     #[serde(default)]
     pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ModelBackend {
+    Cpu,
+    Vulkan,
+}
+impl ModelBackend {
+    fn runtime(self) -> Backend {
+        match self { Self::Cpu => Backend::Cpu, Self::Vulkan => Backend::Vulkan }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -56,6 +71,8 @@ struct RouterConfig {
     #[serde(default)]
     aliases: BTreeMap<String, Vec<String>>,
     default_model: Option<String>,
+    #[serde(default)]
+    decision: Option<crate::routing::DecisionConfig>,
     models: Vec<ModelSpec>,
 }
 
@@ -146,6 +163,11 @@ impl RouterConfig {
                 .is_none_or(|id| ids.contains(id)),
             "default_model must be an exact registered model ID"
         );
+        if let Some(decision) = &self.decision {
+            decision.validate(&ids.iter().map(String::as_str).collect())?;
+            ensure!(!self.aliases.contains_key(&decision.alias),
+                "decision alias cannot also be a static alias");
+        }
         Ok(())
     }
 }
@@ -258,7 +280,7 @@ pub(super) struct RouterError {
     pub(super) message: String,
 }
 impl RouterError {
-    fn new(status: u16, message: impl Into<String>) -> Self {
+    pub(super) fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -278,9 +300,15 @@ pub(super) struct Router {
     directory: PathBuf,
     descriptors: BTreeMap<String, Descriptor>,
     resources: Arc<ManagedResources>,
+    decision: Option<DecisionPolicy>,
     max_waiter_bytes: usize,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+pub(super) struct DecisionPolicy {
+    pub(super) config: crate::routing::DecisionConfig,
+    pub(super) profile: crate::routing::LabelProfile,
 }
 
 /// Keep this lease alive until the request's preparation, queueing, generation,
@@ -373,14 +401,9 @@ fn resolve_names(
 fn confined_path(directory: &Path, id: &str) -> Result<PathBuf> {
     let path = control::selected_path(directory, id)?;
     let source = crate::gguf::Gguf::open(&path)?;
-    ensure!(
-        source
-            .meta
-            .get("general.architecture")
-            .and_then(crate::gguf::Value::as_str)
-            == Some("qwen3"),
-        "managed model routing currently supports dense qwen3 GGUF only: {id}"
-    );
+    ensure!(matches!(source.meta.get("general.architecture")
+        .and_then(crate::gguf::Value::as_str), Some("qwen3" | "qwen35")),
+        "managed model routing supports dense qwen3 and qwen35 GGUF: {id}");
     for shard in source.shard_paths() {
         let actual = shard
             .canonicalize()
@@ -438,8 +461,8 @@ impl Router {
             let path = confined_path(&directory, &spec.id)?;
             let found = control::inspect_model(&directory, &path)?;
             ensure!(
-                found.architecture == "qwen3",
-                "managed routing supports dense qwen3 only"
+                matches!(found.architecture.as_str(), "qwen3" | "qwen35"),
+                "managed routing supports dense qwen3 and qwen35"
             );
             ensure!(
                 found.id == spec.id,
@@ -447,6 +470,18 @@ impl Router {
                 found.id
             );
             let mut args = effective.clone();
+            if let Some(backend) = spec.backend {
+                args.backend.cpu = false;
+                args.backend.backend = Some(backend.runtime());
+                if matches!(backend, ModelBackend::Cpu) {
+                    args.backend.device = None;
+                    args.backend.vram_mib = 0;
+                    args.backend.allow_software_vulkan = false;
+                }
+            }
+            ensure!(found.architecture != "qwen35"
+                || !matches!(args.backend.selected()?, Backend::Vulkan),
+                "qwen35 currently requires a CPU model entry in managed routing; resident Vulkan is unavailable");
             args.ctx = spec.ctx.unwrap_or(effective.ctx);
             args.max_tokens = spec
                 .max_tokens
@@ -484,6 +519,36 @@ impl Router {
         };
         let resources =
             ManagedResources::new(mib(config.ram_budget_mib)?, mib(config.vram_budget_mib)?)?;
+        let decision = config.decision.as_ref().map(|policy| -> Result<DecisionPolicy> {
+            let classifier = &descriptors[&policy.model];
+            ensure!(classifier.args.backend.selected()? == Backend::Cpu,
+                "native decision classifier must explicitly use backend cpu");
+            ensure!(policy.max_input_tokens <= classifier.args.ctx,
+                "decision token limit exceeds classifier context");
+            let source = crate::gguf::Gguf::open(&classifier.path)?;
+            ensure!(source.meta.get("qwen35.attention.causal")
+                .is_some_and(|v| v.as_bool() == Some(false) || v.as_u64() == Some(0)),
+                "decision model must have noncausal qwen35 metadata; generic chat/base models are not T-Decision classifiers");
+            let relative = Path::new(&policy.label_profile);
+            ensure!(relative.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+                "decision label profile must be a relative path inside models_dir");
+            let path = directory.join(relative).canonicalize().context("resolve decision label profile")?;
+            ensure!(path.starts_with(&directory) && path.is_file(),
+                "decision label profile is outside models_dir");
+            let mut bytes = Vec::new();
+            File::open(path)?.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= 512 * 1024, "decision label profile exceeds 512 KiB");
+            let profile: crate::routing::LabelProfile = serde_json::from_slice(&bytes)
+                .context("parse decision label profile")?;
+            profile.validate()?;
+            for target in policy.routes.iter().map(|r| &r.model).chain(std::iter::once(&policy.fallback)) {
+                let target_source = crate::gguf::Gguf::open(&descriptors[target].path)?;
+                ensure!(!target_source.meta.get("qwen35.attention.causal")
+                    .is_some_and(|v| v.as_bool() == Some(false) || v.as_u64() == Some(0)),
+                    "decision target must support causal generation: {target}");
+            }
+            Ok(DecisionPolicy { config: policy.clone(), profile })
+        }).transpose()?;
         let max_waiter_bytes = config
             .max_waiters
             .checked_mul(MAX_BODY_BYTES)
@@ -497,6 +562,7 @@ impl Router {
             directory,
             descriptors,
             resources,
+            decision,
             max_waiter_bytes,
             state: Mutex::new(State {
                 entries,
@@ -517,6 +583,15 @@ impl Router {
             .iter()
             .map(|(id, descriptor)| (id.clone(), descriptor.path.clone()))
             .collect()
+    }
+
+    pub(super) fn decision_policy(&self, requested: &str) -> Option<&DecisionPolicy> {
+        if self.descriptors.contains_key(requested) { return None; }
+        self.decision.as_ref().filter(|p| p.config.alias == requested)
+    }
+
+    pub(super) fn ready(&self, id: &str) -> bool {
+        self.state.lock().unwrap().entries.get(id).is_some_and(|e| e.phase == Phase::Ready)
     }
 
     pub(super) fn acquire(
@@ -974,7 +1049,7 @@ impl Router {
             json!({"id":id,"state":entry.phase.name(),"loads":entry.loads,
                 "load_attempts":entry.load_attempts,"coalesced_waiters":entry.coalesced_waiters,
                 "waiters":entry.waiters,"active_leases":entry.active_leases,
-                "pinned":descriptor.pinned,"ctx":descriptor.args.ctx,
+                "pinned":descriptor.pinned,"backend":descriptor.args.backend.selected().ok(),"ctx":descriptor.args.ctx,
                 "max_tokens":descriptor.args.max_tokens,"parallel":descriptor.args.parallel,
                 "host_reservation_bytes":if entry.reservation_admitted {entry.host_reservation_bytes} else {0},
                 "device_reservation_bytes":if entry.reservation_admitted {entry.device_reservation_bytes} else {0},
@@ -987,6 +1062,11 @@ impl Router {
         }).collect::<Vec<_>>();
         json!({"schema":"nextora.router.v1","version":1,"default_model":self.config.default_model,
             "aliases":self.config.aliases,"resident_models":state.resident_count(),
+            "decision":self.decision.as_ref().map(|p| json!({"alias":p.config.alias,
+                "model":p.config.model,"routes":p.config.routes,"fallback":p.config.fallback,
+                "max_input_tokens":p.config.max_input_tokens,"min_probability":p.config.min_probability,
+                "min_margin":p.config.min_margin,"execution":"native_cpu_full_question_bidirectional_attention_causal_deltanet",
+                "probability_scope":"relative_allowed_label_scores_not_task_success_guarantees"})),
             "loading":usize::from(state.loading.is_some()),"waiters":state.waiting.len(),
             "waiter_bytes":state.waiter_bytes,"waiter_high_water":state.waiter_high_water,
             "active_leases":state.entries.values().map(|e|e.active_leases).sum::<usize>(),

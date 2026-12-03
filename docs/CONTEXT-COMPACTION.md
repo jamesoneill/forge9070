@@ -60,6 +60,8 @@ existing [model routing and memory policy](MODEL-ROUTER.md).
 | `summary_timeout_secs` | `/summarize` only: cooperative execution deadline, `1..=300`, default `60`, starting after inference admission. Model-load/queue waiting has the existing service waiting deadline. |
 
 Unknown fields, wrong types and fields used on the wrong endpoint are errors.
+Native summarization requires a causal generation model. A noncausal decision
+classifier is rejected before it can allocate or retain a generation state slot.
 There is no request flag that can label caller text as an automatically generated
 summary. Sampling, arbitrary prompts, remote providers and tool execution are
 not exposed by the summarization endpoint.

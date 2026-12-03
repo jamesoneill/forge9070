@@ -1,6 +1,7 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod compaction;
 mod control;
+mod decision;
 mod hub;
 mod insight;
 mod progress;
@@ -248,6 +249,8 @@ impl ServedModel {
         }))
     }
     fn lease(self: &Arc<Self>, prompt: &[u32], cache_salt: Option<&str>) -> Result<SequenceLease> {
+        ensure!(!self.model.is_decision_model(),
+            "decision classifiers cannot lease a causal generation cache");
         let mut idle = self.idle.lock().unwrap();
         let best = idle
             .iter()
@@ -747,6 +750,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
         return Ok(());
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/api/router/decide") => decision::preview(server, stream, &request),
         ("GET", "/health") => {
             let ready = server.router.is_some() || server.loaded.read().unwrap().is_some();
             json_response(
@@ -812,8 +816,21 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }
             }
             let mut routed = if let Some(router) = &server.router {
-                match router.acquire(raw["model"].as_str().unwrap_or(""), stream, deadline, request.body.len()) {
-                    Ok(lease) => Some(lease),
+                let native = match decision::resolve(server, router, &raw, stream, deadline, request.body.len()) {
+                    Ok(choice) => choice,
+                    Err(error) => return router_error(stream, error),
+                };
+                let requested = raw["model"].as_str().unwrap_or("");
+                let concrete = native.as_ref().map_or(requested, |(id, _)| id.as_str());
+                match router.acquire(concrete, stream, deadline, request.body.len()) {
+                    Ok(mut lease) => {
+                        if let Some((_, report)) = native {
+                            lease.route["requested_model"] = json!(requested);
+                            lease.route["reason"] = json!("native_decision");
+                            lease.route["decision"] = report;
+                        }
+                        Some(lease)
+                    },
                     Err(error) => return router_error(stream, error),
                 }
             } else { None };
@@ -848,6 +865,10 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(r) => r,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
+            if loaded.model.is_decision_model() {
+                return json_response(stream, 400, &error_value(
+                    "this checkpoint is a decision classifier; use its configured router alias or /api/router/decide"));
+            }
             if routed.is_none() && parsed.model != loaded.id {
                 return json_response(
                     stream,

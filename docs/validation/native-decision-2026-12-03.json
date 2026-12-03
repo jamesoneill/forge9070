@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-03",
+  "scope": "native full-question T-Decision scoring and on-demand specialist selection",
+  "unit_tests": {
+    "command": "cargo test --locked -p nextora-engine --lib --quiet",
+    "passed": 258,
+    "failed": 0,
+    "ignored": 51
+  },
+  "http_decision": {
+    "status": "passed",
+    "checks": [
+      "Authentication and strict validation precede cold loading",
+      "Preview runs the native bidirectional classifier and releases its lease without loading the target",
+      "Automatic chat uses the selected specialist and reports concrete model plus native decision provenance",
+      "Noncausal decision checkpoints cannot be used as ordinary chat models",
+      "Overlong classifier questions fall back without truncating the user request",
+      "Explicit IDs bypass classification and all request leases are released",
+      "Tied model label scores select the configured fallback",
+      "Checkpoint label IDs must match the exact rendered assistant-prefix tokenization"
+    ],
+    "target_backend": "cpu",
+    "classifier_backend": "cpu",
+    "pretrained_quality_verified": false,
+    "physical_gpu_performance_verified": false
+  },
+  "existing_router_checks_passed": 25,
+  "real_checkpoint_header": {
+    "repository": "t-tech/T-Decision-1-2B-GGUF",
+    "revision": "32a5279d05b1c43f386f70775e4535496464712a",
+    "file": "T-Decision-1-2B-Q4_K_M.gguf",
+    "download_scope": "first65536 bytes only; metadata before tokenizer array inspected",
+    "architecture": "qwen35",
+    "attention_causal": false,
+    "blocks": 24,
+    "explicit_recurrent_pattern": "three GDN layers then one full-attention layer, repeated six times"
+  },
+  "pretrained_inference_verified": false,
+  "physical_gpu_verified": false,
+  "local_vulkan_validation": {
+    "status": "unavailable",
+    "reason": "No Vulkan ICD driver in execution environment; mixed-backend option normalization fixed and CI check added"
+  },
+  "source_sha256": {
+    "crates/nextora-engine/src/qwen35_decision.rs": "bbcd066b558cb9715f48465c7b46f9b8567f536f77b7ff8d067567b3d5c2a775",
+    "crates/nextora-engine/src/routing.rs": "1f79ab35df64aa0947b9f30e1ce08342d4f13d0b82b77d9449172fff5f3551af",
+    "crates/nextora-engine/src/server/decision.rs": "a23af8a6eec1ed4eb519860ed640849d1f61b62cc5c0336297789c57374e2ef5",
+    "scripts/make_tdecision_fixture.py": "6370faa55f80acc3ffbec5e5d19db418ed277bfedc081b4ff5aaa2a3f75609a3",
+    "tests/fixtures/tiny-tdecision.gguf": "468008c7dfd8231dfa0c54115763ca3835ea732e74c2327e21d69e93079c0abe"
+  }
+}

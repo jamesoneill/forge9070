@@ -122,11 +122,17 @@ impl BackendArgs {
     fn resolve_architecture_with_probe(&self, architecture: &str,
         probe: impl FnOnce(&DeviceOptions) -> Result<Option<usize>>) -> Result<ResolvedBackend> {
         ensure!(crate::supports_architecture(architecture),
-            "unsupported or disabled architecture {architecture}; MiniCPM5 requires --features experimental-minicpm5");
+            "unsupported or disabled architecture {architecture}; check the architecture feature flag (experimental-minicpm5 or experimental-inkling2)");
         let requested = self.selected()?;
+        if architecture == "olmicro" {
+            ensure!(matches!(requested, Backend::Auto | Backend::Cpu),
+                "Olmicro currently supports native CPU execution only");
+        }
+        ensure!(requested != Backend::Hybrid || crate::architecture_backends(architecture).contains(&"hybrid"),
+            "{architecture} has no verified hybrid execution path; use --backend cpu");
         if !crate::architecture_backends(architecture).contains(&"vulkan") {
             ensure!(requested != Backend::Vulkan,
-                "{architecture} supports CPU or hybrid; a resident Vulkan graph is not implemented");
+                "{architecture} has no resident Vulkan graph; check architecture_backends for supported execution");
             if requested == Backend::Auto {
                 ensure!(self.permits_cpu_selection(),
                     "{architecture} has no resident Vulkan graph; auto cannot discard explicit Vulkan settings");
@@ -316,6 +322,24 @@ pub(crate) enum LoadStep {
 }
 
 impl RuntimeModel {
+    pub(crate) fn is_decision_model(&self) -> bool {
+        match &self.execution {
+            Execution::Cpu(model) | Execution::Hybrid { model, .. } => model.is_decision_model(),
+            Execution::Vulkan(_) => false,
+        }
+    }
+
+    pub(crate) fn decision_logits(&self, tokens: &[u32], cancelled: impl Fn() -> bool) -> Result<Vec<f32>> {
+        // Full-question scratch is covered by the managed model reservation.
+        // Hold a promised sequence slot for the entire evaluation even though
+        // no persistent or reusable decode sequence is created.
+        let _slot = self.managed.as_ref().map(|m| m.lease()).transpose()?;
+        match &self.execution {
+            Execution::Cpu(model) | Execution::Hybrid { model, .. } => model.decision_logits(tokens, cancelled),
+            Execution::Vulkan(_) => bail!("native decision scoring has no resident Vulkan graph"),
+        }
+    }
+
     /// Geometry/RAM planning and physical budget discovery only; no Vulkan
     /// logical device, GPU allocation or inference is performed.
     pub fn fit_plan(path: &Path, context: usize, options: &BackendArgs) -> Result<serde_json::Value> {
@@ -501,7 +525,10 @@ impl RuntimeModel {
         // Warmup is potentially expensive: only perform it for an accepted
         // tokenizer/model pair. Expert warmup never changes model precision.
         let warmup_start = std::time::Instant::now();
-        let warmup = if options.expert_warmup && routed_device_cache {
+        let fused_inkling = source.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("inkling2_loop");
+        let warmup = if options.expert_warmup && fused_inkling {
+            serde_json::json!({"enabled":false,"reason":"fused Inkling experts populate the bounded cache on demand"})
+        } else if options.expert_warmup && routed_device_cache {
             progress(LoadStep::Stage("warming", "Preparing the expert cache"));
             serde_json::to_value(source.warm_expert_cache_with_progress(|total, report| {
                 progress(LoadStep::Warmup {
@@ -553,6 +580,8 @@ impl RuntimeModel {
         self.backend
     }
     pub fn new_sequence(&self) -> Result<RuntimeSequence> {
+        ensure!(!self.is_decision_model(),
+            "decision classifiers use full-question scoring and cannot allocate reusable generation sequences");
         let lease = self.managed.as_ref().map(|reservation| reservation.lease()).transpose()?;
         let state = match &self.execution {
             Execution::Cpu(m) | Execution::Hybrid { model: m, .. } => {
@@ -587,6 +616,16 @@ impl RuntimeModel {
             (Execution::Vulkan(m), RuntimeSequence::Vulkan(s)) => m.prefill(s, tokens),
             _ => bail!("sequence belongs to another execution backend"),
         }
+    }
+    pub(crate) fn mtp_target(&self) -> Result<&crate::qwen35::Qwen35> {
+        ensure!(self.managed.is_none(), "managed residency does not reserve native MTP state");
+        let model = match &self.execution {
+            Execution::Cpu(model) | Execution::Hybrid { model, .. } => model,
+            Execution::Vulkan(_) => bail!("native MTP currently supports CPU or hybrid execution"),
+        };
+        let target = model.qwen35_model().context("native MTP currently requires dense GGUF qwen35")?;
+        target.mtp_ready()?;
+        Ok(target)
     }
     pub(crate) fn speculative_verification_mode(&self) -> Result<&'static str> {
         ensure!(self.managed.is_none(), "managed residency currently supports ordinary generation; speculative state needs a separate reservation");
@@ -683,7 +722,12 @@ impl RuntimeModel {
                 serde_json::json!({"backend":"vulkan_hybrid","execution":"CPU model state and explicitly selected Vulkan/CPU projection policy","statistics":executor.stats()})
             }
         };
+        let inkling = match &self.execution {
+            Execution::Cpu(model) | Execution::Hybrid { model, .. } => model.inkling_config(),
+            Execution::Vulkan(_) => None,
+        };
         serde_json::json!({"engine":crate::ENGINE_ID,"version":crate::ENGINE_VERSION,"config":self.config(),
+            "inkling2":inkling,
             "backend_selection":self.selection,
             "host_memory_plan":self.host_plan,"expert_warmup":self.warmup,
             "managed_reservation":self.managed.as_ref().map(|r|r.report()),
@@ -817,6 +861,16 @@ mod backend_selection_tests {
     }
 
     #[test]
+    fn inkling_backend_policy_is_explicitly_cpu_only() {
+        let auto=args(Backend::Auto).resolve_architecture_with_probe("inkling2_loop", |_| panic!("Inkling must not probe GPU"));
+        assert_eq!(auto.is_ok(),cfg!(feature="experimental-inkling2"));
+        if let Ok(cpu)=auto { assert_eq!(cpu.selection.selected,Backend::Cpu); }
+        for backend in [Backend::Vulkan,Backend::Hybrid] {
+            assert!(args(backend).resolve_architecture_with_probe("inkling2_loop", |_| panic!("unsupported backend must not probe")).is_err());
+        }
+    }
+
+    #[test]
     fn architecture_policy_resolves_before_discovery_without_discarding_gpu_intent() {
         let automatic = args(Backend::Auto);
         let cpu = automatic.resolve_architecture_with_probe("qwen35", |_| panic!("unsupported graph must not probe")).unwrap();
@@ -840,6 +894,15 @@ mod backend_selection_tests {
             assert!(explicit.resolve_architecture_with_probe("qwen35", |_| panic!("must not probe")).is_err());
         }
         assert_eq!(args(Backend::Hybrid).resolve_architecture_with_probe("qwen35", |_| panic!("explicit must not probe")).unwrap().selection.selected, Backend::Hybrid);
+    }
+
+    #[test]
+    fn olmicro_is_explicitly_cpu_only_before_hardware_discovery() {
+        let resolve = |backend| args(backend).resolve_architecture_with_probe("olmicro", |_| panic!("CPU-only architecture must not probe"));
+        assert_eq!(resolve(Backend::Auto).unwrap().selection.selected, Backend::Cpu);
+        assert_eq!(resolve(Backend::Cpu).unwrap().selection.selected, Backend::Cpu);
+        assert!(resolve(Backend::Vulkan).is_err());
+        assert!(resolve(Backend::Hybrid).is_err());
     }
 
     #[test]

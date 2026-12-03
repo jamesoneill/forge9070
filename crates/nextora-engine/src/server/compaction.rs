@@ -78,6 +78,10 @@ fn prepare(
     if let Some(lease) = &mut routed {
         lease.route["execution_backend"] = json!(loaded.model.backend());
     }
+    if mode == Mode::Native && loaded.model.is_decision_model() {
+        return Err(Failure::new(400,
+            "native summarization requires a causal generation model; this checkpoint is a decision classifier"));
+    }
     let original = input
         .chat(&input.messages, loaded.default_max_tokens)
         .map_err(|e| Failure::new(400, e))?;

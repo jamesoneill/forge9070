@@ -123,7 +123,8 @@ fn packed_gpu_type_inventory_matches_public_types() {
         assert!(supports_quant(id));
         assert!(QuantType::try_from(id).is_ok());
     }
-    for id in [3, 99, u32::MAX] {
+    assert!(QuantType::try_from(40).is_ok()); // Native CPU NVFP4 only.
+    for id in [3, 40, 99, u32::MAX] {
         assert!(!supports_quant(id));
     }
 }

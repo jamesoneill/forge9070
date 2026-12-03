@@ -1,10 +1,11 @@
-//! Fixed Inkling 2 Mini loop schedule, NOT an inference implementation.
+//! Fixed Inkling 2 Mini schedule diagnostics. Native text execution is in `inkling`.
 //!
 //! Source design: 24 stored layers; layers 0..5 prelude, layers 6..17
 //! evaluated three times, layers 18..23 epilogue (48 layer applications).
 //! Learned cross-pass message mixing and attention/MLP residual gates are
 //! essential: simply replaying Qwen blocks would be mathematically wrong.
-//! This module only models the required scheduling and dependency graph.
+//! This module models the required scheduling and dependency graph; the
+//! `experimental-inkling2` runtime also executes its trained tensor graph.
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -88,20 +89,19 @@ pub fn compatibility_diagnostics(architecture: &str) -> serde_json::Value {
     serde_json::json!({
         "architecture":architecture,
         "recognized":architecture=="inkling2_loop",
-        "native_inference_supported":false,
+        "native_inference_supported":architecture=="inkling2_loop" && cfg!(feature="experimental-inkling2"),
+        "required_feature":"experimental-inkling2",
+        "backends":["cpu"],
         "pretrained_model_verified":false,
         "fixed_loop_passes":LOOP_PASSES,
         "stored_layers":STORED_LAYERS,
         "scheduled_layer_applications":EXECUTED_LAYER_APPLICATIONS,
-        "missing_before_execution":[
-            "independent reference tensor-layout and tokenizer validation",
-            "trained cross-pass residual/message gates and attention/MLP mixing",
-            "local/global attention and pass-aware KV cache ownership",
-            "NVFP4/MXFP8 or supported GGUF dequantization parity",
-            "fixture-based CPU reference output, then Vulkan numerical parity",
-            "model-level quality and RX 9070 XT physical-GPU benchmarks"
+        "remaining_validation":[
+            "pretrained mainline GGUF full-logit/quality parity",
+            "physical RX 9070 XT GPU implementation and benchmarks",
+            "raw safetensors NVFP4/MXFP8 import and vision execution are unsupported"
         ],
-        "message":"Recognized architectural layout only. Nextora does not load or generate with Inkling 2 Mini."
+        "message":"Native fixed-loop text CPU execution requires experimental-inkling2. Independent tiny scalar-oracle tests do not establish pretrained-model or GPU parity."
     })
 }
 
@@ -139,7 +139,7 @@ mod tests {
             assert!(schedule(passes).is_err());
         }
         let report=compatibility_diagnostics("inkling2_loop");
-        assert_eq!(report["native_inference_supported"],false);
+        assert_eq!(report["native_inference_supported"],cfg!(feature="experimental-inkling2"));
         assert_eq!(report["scheduled_layer_applications"],48);
     }
 }

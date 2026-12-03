@@ -46,6 +46,7 @@ jobs:
         run: |
           python scripts/validate-native-api.py --help
           python scripts/validate-context-compaction.py --help
+          python scripts/validate-dr-tulu2.py --help
           python scripts/validate-native-ui.py --help
           python scripts/validate-native-gpu-api.py --help
           python scripts/benchmark-concurrency.py --help
@@ -54,6 +55,17 @@ jobs:
           python scripts/test-benchmark-backends.py
       - name: Reproduce the MiniCPM5 fixture
         run: python scripts/make_minicpm5_fixture.py tests/fixtures/tiny-minicpm5.gguf --check
+      - name: Reproduce Qwen35 target and trained-head MTP scalar fixtures
+        run: |
+          python scripts/make_qwen35_fixture.py tests/fixtures/tiny-qwen35.gguf --check
+          python scripts/make_qwen35_fixture.py tests/fixtures/tiny-qwen35-mtp.gguf --mtp --check
+      - name: Reproduce the native Inkling loop fixture and scalar oracle
+        run: python scripts/make_inkling_fixture.py --check
+      - name: Check fused Qwen35 fixtures and local Olmicro conversion
+        run: |
+          python scripts/make_qwen35_fused_fixture.py --check
+          python -m pip install --disable-pip-version-check numpy==2.3.5
+          python scripts/test-convert-olmicro.py
       - name: Check DSpark conversion and reproduce its fixtures
         run: |
           python scripts/convert_dspark.py --help
@@ -132,8 +144,12 @@ jobs:
         run: python scripts/validate-native-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-api.json
       - name: Check explicit native context compaction and summarization
         run: python scripts/validate-context-compaction.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-context-compaction.json
+      - name: Check pinned DR-Tulu2 research tool protocol
+        run: python scripts/validate-dr-tulu2.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-dr-tulu2.json
       - name: Check on-demand model routing and eviction
         run: python scripts/validate-native-router.py --binary target/release/${{ matrix.executable }} --backend cpu --output artifacts/ci-router-cpu.json
+      - name: Check native decision routing and fallback
+        run: python scripts/validate-native-decision.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-decision-cpu.json
       - name: Check per-model tuning worker and saved-result lifecycle
         run: python scripts/validate-native-tuning.py --binary target/release/${{ matrix.executable }}
       - name: Check model preparation, restoration and dense-model chat
@@ -177,6 +193,7 @@ jobs:
         run: |
           cargo test --locked -p nextora-engine --lib managed_ -- --ignored --test-threads=1
           python scripts/validate-native-router.py --binary target/release/nextora --backend vulkan --output artifacts/ci-router-vulkan.json
+          python scripts/validate-native-decision.py --binary target/release/nextora --backend vulkan --output artifacts/ci-decision-vulkan.json
       - name: Check Vulkan kernels and all-expert retention
         if: runner.os == 'Linux'
         env:
@@ -196,6 +213,8 @@ jobs:
         run: |
           cargo build --locked -p nextora-engine --all-features --profile test --bin nextora
           python scripts/validate-dspark.py --binary target/debug/${{ matrix.executable }} --output artifacts/ci-dspark-cpu.json
+          python scripts/validate-inkling.py --binary target/debug/${{ matrix.executable }} --output artifacts/ci-inkling-cpu.json
+          python scripts/validate-mtp.py --binary target/debug/${{ matrix.executable }} --output artifacts/ci-mtp-cpu.json
       - name: Check resident learned DSpark CLI
         if: runner.os == 'Linux'
         env:

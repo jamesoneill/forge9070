@@ -45,8 +45,11 @@ function createNextoraRouter(state, api, refresh, updateChat) {
     if (!enabled || !snapshot) return;
     const models = snapshot.models || [];
     const aliases = Object.keys(snapshot.aliases || {}).filter(id => !models.some(model => model.id === id));
+    const decision = snapshot.decision;
+    if (decision?.alias && !aliases.includes(decision.alias)) aliases.unshift(decision.alias);
     if (snapshot.default_model && !aliases.includes('auto') && !models.some(m => m.id === 'auto')) aliases.unshift('auto');
-    const options = [...aliases.map(id => ({ id, label: id + ' · task route' })), ...models.map(m => ({ id: m.id, label: m.id }))];
+    const options = [...aliases.map(id => ({ id, label: id + (id === decision?.alias ? ' · automatic decision' : ' · task route') })),
+      ...models.filter(m => m.id !== decision?.model).map(m => ({ id: m.id, label: m.id }))];
     const key = JSON.stringify(options);
     if (key !== selectionKey) {
       selectionKey = key;
