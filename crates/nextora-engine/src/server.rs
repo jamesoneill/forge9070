@@ -762,6 +762,23 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
             let data=server.catalogue.read().unwrap().keys().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"local","loaded":active.as_ref()==Some(id)})).collect::<Vec<_>>();
             json_response(stream, 200, &json!({"object":"list","data":data}))
         }
+        ("POST", "/api/context/compact") => {
+            let input: Value = match serde_json::from_slice(&request.body) {
+                Ok(value) => value,
+                Err(error) => return json_response(stream, 400, &error_value(&error.to_string())),
+            };
+            let (Some(messages), Some(end), Some(summary)) = (
+                input["messages"].as_array(),
+                input["end"].as_u64().and_then(|n| usize::try_from(n).ok()),
+                input["summary"].as_str(),
+            ) else {
+                return json_response(stream, 400, &error_value("messages, end and summary required"));
+            };
+            match crate::context_compaction::compact(messages, end, summary) {
+                Ok(messages) => json_response(stream, 200, &json!({"messages":messages,"automatic_summary":false})),
+                Err(error) => json_response(stream, 400, &error_value(&error.to_string())),
+            }
+        }
         ("GET", "/v1/status") => {
             let admission = server.admission.snapshot();
             let progress = server.load_progress.lock().unwrap().snapshot();
