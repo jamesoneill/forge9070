@@ -2,7 +2,7 @@
 """Tiny untrained Qwen35 GGUF plus independent scalar reference outputs.
 
 The fixture has three DeltaNet layers and one gated-attention layer, partial
-RoPE, tiled value-head order, dense SwiGLU, and an optional validated MTP block.
+RoPE, tiled value-head order, dense SwiGLU, and an optional executable NextN/MTP block.
 It uses no downloaded weights or Python packages. It proves equations and
 state behavior, not pretrained quality or hardware speed.
 """
@@ -38,7 +38,7 @@ def build(mtp=False):
     norm('output_norm.weight',n);matrix('output.weight',n,len(tokens),91,.13)
     for layer in range(5 if mtp else 4):
         prefix=f'blk.{layer}.';draft=layer==4
-        if not draft:norm(prefix+'attn_norm.weight',n)
+        norm(prefix+'attn_norm.weight',n)
         norm(prefix+'post_attention_norm.weight',n)
         matrix(prefix+'ffn_gate.weight',n,ff,layer+1,.08);matrix(prefix+'ffn_up.weight',n,ff,layer+2,.09);matrix(prefix+'ffn_down.weight',ff,n,layer+3,.08)
         if layer>=3:
@@ -112,9 +112,64 @@ def build(mtp=False):
             update=mv(p+'ffn_down.weight',[silu(a)*b for a,b in zip(gate,up)]);residual=[a+b for a,b in zip(residual,update)]
         hidden=rms(residual,values('output_norm.weight'));logits=mv('output.weight',hidden)
         golden.append({'hidden':hidden,'logits':logits[:16]})
-    return raw,{'prompt':[3,8,19,77],'steps':golden,'recurrent':states,'keys':keys,'values':vals}
+    reference={'prompt':[3,8,19,77],'steps':golden,'recurrent':states,'keys':keys,'values':vals}
+    if mtp:
+        # Independent scalar NextN interpreter. Target and draft h_nextn rows
+        # are post-final-RMSNorm, and token x_p pairs with hidden h_(p-1).
+        # References: llama.cpp src/models/qwen35.cpp graph_mtp and
+        # common/speculative.cpp common_speculative_impl_draft_mtp.
+        draft_keys=[];draft_values=[]
+        def nextn(token,previous):
+            position=len(draft_keys)//(kv*hd);p='blk.4.'
+            embed=values('token_embd.weight')[token*n:(token+1)*n]
+            fused=rms(embed,values(p+'nextn.enorm.weight'))+rms(previous,values(p+'nextn.hnorm.weight'))
+            residual=mv(p+'nextn.eh_proj.weight',fused)
+            x=rms(residual,values(p+'attn_norm.weight'))
+            qg=mv(p+'attn_q.weight',x);q=[]
+            for h in range(heads):q.extend(rms(qg[2*h*hd:2*h*hd+hd],values(p+'attn_q_norm.weight')))
+            k=rms(mv(p+'attn_k.weight',x),values(p+'attn_k_norm.weight'));v=mv(p+'attn_v.weight',x)
+            for vector,count in [(q,heads),(k,kv)]:
+                for h in range(count):
+                    a,b=vector[h*hd],vector[h*hd+1];co,si=math.cos(position),math.sin(position)
+                    vector[h*hd]=a*co-b*si;vector[h*hd+1]=b*co+a*si
+            draft_keys.extend(k);draft_values.extend(v);attention=[]
+            for h in range(heads):
+                scores=[sum(q[h*hd+j]*draft_keys[t*kv*hd+j] for j in range(hd))/math.sqrt(hd) for t in range(position+1)]
+                probs=[math.exp(s-max(scores)) for s in scores];denom=sum(probs)
+                attention.extend(sum(probs[t]*draft_values[t*kv*hd+j] for t in range(position+1))/denom*sigmoid(qg[2*h*hd+hd+j]) for j in range(hd))
+            residual=[a+b for a,b in zip(residual,mv(p+'attn_output.weight',attention))]
+            x=rms(residual,values(p+'post_attention_norm.weight'));gate=mv(p+'ffn_gate.weight',x);up=mv(p+'ffn_up.weight',x)
+            residual=[a+b for a,b in zip(residual,mv(p+'ffn_down.weight',[silu(a)*b for a,b in zip(gate,up)]))]
+            hidden=rms(residual,values(p+'nextn.shared_head_norm.weight'))
+            return {'token':token,'input_hidden':previous[:],'hidden':hidden,'logits':mv('output.weight',hidden)}
+        mtp_steps=[];previous=[0.]*n
+        for token,target in zip(reference['prompt'],golden):
+            mtp_steps.append(nextn(token,previous));previous=target['hidden']
+        reference['mtp']={'hidden_contract':'post_final_norm','steps':mtp_steps,
+            'keys':draft_keys[:],'values':draft_values[:]}
+        # Autoregressive draft chain uses its own normalized output hidden row.
+        token=max(range(len(logits)),key=logits.__getitem__);chain=[]
+        for _ in range(3):
+            row=nextn(token,previous);chain.append(row);previous=row['hidden']
+            token=max(range(len(row['logits'])),key=row['logits'].__getitem__)
+        reference['mtp'].update(chain=chain,chain_keys=draft_keys,chain_values=draft_values)
+    return raw,reference
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('output',type=Path);parser.add_argument('--mtp',action='store_true');args=parser.parse_args()
-    data,reference=build(args.mtp);args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_bytes(data);args.output.with_suffix('.reference.json').write_text(json.dumps(reference,indent=2)+'\n');print(args.output,len(data))
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',type=Path)
+    parser.add_argument('--mtp',action='store_true')
+    parser.add_argument('--check',action='store_true',help='Verify committed fixture and reference without modifying them')
+    args=parser.parse_args()
+    data,reference=build(args.mtp)
+    golden=(json.dumps(reference,indent=2)+'\n').encode()
+    reference_path=args.output.with_suffix('.reference.json')
+    if args.check:
+        if args.output.read_bytes()!=data or reference_path.read_bytes()!=golden:
+            raise SystemExit('fixture/reference differ from deterministic scalar generator')
+        print('Verified',args.output,len(data))
+    else:
+        args.output.parent.mkdir(parents=True,exist_ok=True)
+        args.output.write_bytes(data);reference_path.write_bytes(golden)
+        print(args.output,len(data))
 if __name__=='__main__':main()

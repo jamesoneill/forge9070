@@ -169,3 +169,14 @@ Version 0.4's greedy-position and CPU sampler corrections are changes to those
 sources, not claims made by the upstream project. The included modified files,
 tests and validation record establish what changed locally. No upstream
 benchmark is presented as an RX 9070 XT result for this distribution.
+
+## Native T-Decision routing (3 December 2026)
+
+- Publisher: https://huggingface.co/blog/t-tech/t-decision-1 (1 December 2026).
+- Official adapter and New256 label data: https://huggingface.co/t-tech/T-Decision-1-2B-GGUF/tree/32a5279d05b1c43f386f70775e4535496464712a .
+- `tests/fixtures/tdecision-new256-profile.json` is the unmodified Apache-2.0
+  profile from `tokenizer/new256-profile.json` at that revision. The native Rust
+  policy/full-question graph and synthetic scalar oracle are independently
+  implemented; the Python adapter is not included or executed at runtime.
+- Native CPU logits are tested on untrained generated fixtures. No pretrained
+  classifier accuracy or RX9070XT throughput claim follows from those tests.

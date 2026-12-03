@@ -1,0 +1,18 @@
+{
+  "repo": "t-tech/T-Decision-1-2B-GGUF",
+  "revision": "32a5279d05b1c43f386f70775e4535496464712a",
+  "filename": "T-Decision-1-2B-Q4_K_M.gguf",
+  "file_bytes": 2171213696,
+  "published_full_file_sha256": "9aa0668a77fc5fb3e047eac7276022806b6ccc060324a1575ec1ac370741ffe4",
+  "header_bytes": 10959488,
+  "header_sha256": "6f8a6782fba67187610a3571ed4403e443638754e281130c669c0313a27ea1b3",
+  "chat_template_sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+  "label_profile": {
+    "url": "https://huggingface.co/t-tech/T-Decision-1-2B-GGUF/resolve/32a5279d05b1c43f386f70775e4535496464712a/tokenizer/new256-profile.json",
+    "fixture": "tdecision-new256-profile.json",
+    "bytes": 5366,
+    "sha256": "c0f788fb9327aada779565ea19b9c96e4ddad2446c928aa0983bcad8f725dc1b"
+  },
+  "licence": "Apache-2.0",
+  "scope": "The exact aligned GGUF header and published label profile were read. The tensor payload was not fetched; the publisher's full-file hash was recorded, not verified."
+}

@@ -9,15 +9,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub struct ChatTemplate {
     env: Option<minijinja::Environment<'static>>,
+    raw_only: bool,
 }
 impl ChatTemplate {
     pub fn new(g: &Gguf) -> Result<Self> {
+        let raw_only = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("olmicro");
+        ensure!(!raw_only || !g.meta.contains_key("tokenizer.chat_template"),
+            "released Olmicro base models have no trained chat template");
         let Some(source) = g
             .meta
             .get("tokenizer.chat_template")
             .and_then(|v| v.as_str())
         else {
-            return Ok(Self { env: None });
+            return Ok(Self { env: None, raw_only });
         };
         let mut env = minijinja::Environment::new();
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
@@ -37,9 +41,10 @@ impl ChatTemplate {
             },
         );
         env.add_template_owned("chat", without_generation_annotations(source)?)?;
-        Ok(Self { env: Some(env) })
+        Ok(Self { env: Some(env), raw_only })
     }
     pub fn render(&self, request: &ChatRequest) -> Result<String> {
+        ensure!(!self.raw_only, "Olmicro is a base model: use raw-prompt generation; chat and tool routing are not supported");
         if let Some(env) = &self.env {
             let mut values = json!({"messages":request.messages,"add_generation_prompt":true,
                 "enable_thinking":request.thinking,"preserve_thinking":true,"add_vision_id":false,

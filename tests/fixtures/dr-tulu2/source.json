@@ -1,0 +1,66 @@
+{
+  "model": "allenai/DR-Tulu2-4B",
+  "revision": "bde87918a2252548660c1ed7cdb46bc87fc341d9",
+  "retrieved": "2026-12-03",
+  "license": "Apache-2.0",
+  "scope": "Official small metadata/template files only; no model weights.",
+  "files": {
+    "chat_template.jinja": {
+      "url": "https://huggingface.co/allenai/DR-Tulu2-4B/resolve/bde87918a2252548660c1ed7cdb46bc87fc341d9/chat_template.jinja",
+      "sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+      "bytes": 7756
+    },
+    "config.json": {
+      "url": "https://huggingface.co/allenai/DR-Tulu2-4B/resolve/bde87918a2252548660c1ed7cdb46bc87fc341d9/config.json",
+      "sha256": "7548f759a63a7e3862396c600cbefc5f962715a93ca75d631347f358d316b38e",
+      "bytes": 2896
+    },
+    "generation_config.json": {
+      "url": "https://huggingface.co/allenai/DR-Tulu2-4B/resolve/bde87918a2252548660c1ed7cdb46bc87fc341d9/generation_config.json",
+      "sha256": "aaba716c1c3b8d85ed91268153d53cf1caeef458d56c4aad008d7b51810ec9ea",
+      "bytes": 204
+    },
+    "tokenizer_config.json": {
+      "url": "https://huggingface.co/allenai/DR-Tulu2-4B/resolve/bde87918a2252548660c1ed7cdb46bc87fc341d9/tokenizer_config.json",
+      "sha256": "e5d078b00e6c1223b32444db8c1001dc71d86ceef8ee706b5bf084c3a43a1f9c",
+      "bytes": 1121
+    },
+    "LICENSE": {
+      "url": "https://raw.githubusercontent.com/allenai/dr-tulu2/b2ab734c3dc6c3a3925002249b392cd0c769aedc/LICENSE",
+      "sha256": "f5118b9c9e98b0f4076214ee13f68d5f73c13b077c44544cb9a0c4ed9155065c",
+      "bytes": 11695
+    },
+    "prompt.json": {
+      "url": "https://raw.githubusercontent.com/allenai/dr-tulu2/b2ab734c3dc6c3a3925002249b392cd0c769aedc/drtulu2-client/drtulu2/prompts/prompt.json",
+      "sha256": "f49da799caf0cc7d0536f2c40c6183f9b2c7e314065e41716641c6a5675ae348",
+      "bytes": 1722
+    },
+    "search-description.txt": {
+      "url": "https://raw.githubusercontent.com/allenai/dr-tulu2/b2ab734c3dc6c3a3925002249b392cd0c769aedc/drtulu2-client/drtulu2/prompts/search-description.txt",
+      "sha256": "e8618c2ab3d903b2399eef62aaeaffabf438d64ba65fad06457fb902f8ddbe3d",
+      "bytes": 179
+    },
+    "webterminal-description.txt": {
+      "url": "https://raw.githubusercontent.com/allenai/dr-tulu2/b2ab734c3dc6c3a3925002249b392cd0c769aedc/drtulu2-client/drtulu2/prompts/webterminal-description.txt",
+      "sha256": "f01384f74eb23b57aff174d0b2a110d932a19400479fff6bb6fb86a1d5746de9",
+      "bytes": 214
+    }
+  },
+  "client_revision": "b2ab734c3dc6c3a3925002249b392cd0c769aedc",
+  "tool_contract_source": {
+    "url": "https://github.com/allenai/dr-tulu2/blob/b2ab734c3dc6c3a3925002249b392cd0c769aedc/drtulu2-client/drtulu2/environment.py",
+    "sha256": "98a7503d888036a712517678bd2e305cd5b16f7353e6f83c8829b921fff0ea36",
+    "scope": "query_only search(query: str); webterminal(command: str); schemas in reference generator are an adaptation of these signatures, not an executed Verifiers export."
+  },
+  "gguf": {
+    "repo": "bartowski/allenai_DR-Tulu2-4B-GGUF",
+    "revision": "71847f39f71b2c9efa2eb76676c599f008e8fd22",
+    "filename": "allenai_DR-Tulu2-4B-Q6_K.gguf",
+    "file_bytes": 3689876672,
+    "header_bytes": 10966208,
+    "header_sha256": "8a4b75d7a6bb58c205d19e25074ed1159bf7d5c7999f04de76193cb4a7cf882f",
+    "url": "https://huggingface.co/bartowski/allenai_DR-Tulu2-4B-GGUF/resolve/71847f39f71b2c9efa2eb76676c599f008e8fd22/allenai_DR-Tulu2-4B-Q6_K.gguf",
+    "scope": "Only the exact GGUF header was read; no tensor payload or full-file integrity validation.",
+    "claimed_full_file_sha256": "8718d84c896f119c24c01c7c641882615414b03479f867c5b93a8ca806d9ece5"
+  }
+}

@@ -6,7 +6,7 @@
 //! The public format IDs, IEEE encodings and Q4_0/Q8_0 block layouts are used
 //! here. This module contains no RustingStrata code or execution dependency.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use half::f16;
 use serde::Serialize;
 
@@ -31,6 +31,9 @@ pub enum QuantType {
     IQ3_S,
     IQ4_NL,
     IQ4_XS,
+    /// GGML storage type 40: four UE4M3 scales and 32 E2M1 bytes per 64 values.
+    /// CPU decoding is supported; resident Vulkan kernels do not support it.
+    NVFP4,
 }
 
 impl TryFrom<u32> for QuantType {
@@ -44,6 +47,7 @@ impl TryFrom<u32> for QuantType {
             8 => Self::Q8_0,
             30 => Self::BF16,
             42 => Self::Q2_0,
+            40 => Self::NVFP4,
             11 => Self::Q3_K,
             12 => Self::Q4_K,
             13 => Self::Q5_K,
@@ -54,7 +58,7 @@ impl TryFrom<u32> for QuantType {
             20 => Self::IQ4_NL,
             23 => Self::IQ4_XS,
             other => bail!(
-                "GGML tensor type {other} is unsupported by the independent Forge engine; supported: F32, F16, BF16, Q4_0, Q8_0, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS"
+                "GGML tensor type {other} is unsupported by the independent Forge engine; supported: F32, F16, BF16, Q4_0, Q8_0, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, NVFP4 (CPU)"
             ),
         })
     }
@@ -78,6 +82,7 @@ impl QuantType {
             Self::IQ3_S => 21,
             Self::IQ4_NL => 20,
             Self::IQ4_XS => 23,
+            Self::NVFP4 => 40,
         }
     }
 
@@ -98,13 +103,14 @@ impl QuantType {
             Self::IQ3_S => "IQ3_S",
             Self::IQ4_NL => "IQ4_NL",
             Self::IQ4_XS => "IQ4_XS",
+            Self::NVFP4 => "NVFP4",
         }
     }
 
     pub const fn block_elements(self) -> usize {
         match self {
             Self::Q4_0 | Self::Q8_0 | Self::IQ4_NL => 32,
-            Self::Q2_0 => 64,
+            Self::Q2_0 | Self::NVFP4 => 64,
             Self::Q3_K
             | Self::Q4_K
             | Self::Q5_K
@@ -132,6 +138,7 @@ impl QuantType {
             Self::IQ3_XXS => 98,
             Self::IQ3_S => 110,
             Self::IQ4_XS => 136,
+            Self::NVFP4 => 36,
         }
     }
 
@@ -291,7 +298,11 @@ pub(crate) fn dot_finite_input(ty: QuantType, bytes: &[u8], input: &[f32]) -> Re
         "portable_f64_k_quant" => dot_k_wide(ty, bytes, input),
         _ => return dot_scalar_finite(ty, bytes, input),
     };
-    ensure!(value.is_finite(), "non-finite {} dot-product result", ty.name());
+    ensure!(
+        value.is_finite(),
+        "non-finite {} dot-product result",
+        ty.name()
+    );
     Ok(value)
 }
 
@@ -447,7 +458,10 @@ unsafe fn dot_k_avx512(ty: QuantType, bytes: &[u8], input: &[f32]) -> f32 {
 fn dot_k_wide(ty: QuantType, bytes: &[u8], input: &[f32]) -> f32 {
     let mut sums = [0.0f64; 4];
     let mut decoded = [0.0f32; 256];
-    for (block, values) in bytes.chunks_exact(ty.block_bytes()).zip(input.chunks_exact(256)) {
+    for (block, values) in bytes
+        .chunks_exact(ty.block_bytes())
+        .zip(input.chunks_exact(256))
+    {
         decode_extended_block(ty, block, &mut decoded);
         for (weights, activations) in decoded.chunks_exact(4).zip(values.chunks_exact(4)) {
             for lane in 0..4 {
@@ -664,6 +678,33 @@ unsafe fn dot_f16_avx2_fma_f16c(bytes: &[u8], input: &[f32]) -> f32 {
 fn decode_extended_block(ty: QuantType, b: &[u8], out: &mut [f32]) {
     use tables::*;
     match ty {
+        QuantType::NVFP4 => {
+            // Primary layout: llama.cpp 1715275 ggml-common.h / ggml-quants.c.
+            // A scale covers 16 values; each byte pairs positions j and j+8
+            // inside that group. This differs from adjacent-nibble safetensors.
+            const E2M1: [f32; 16] = [
+                0., 0.5, 1., 1.5, 2., 3., 4., 6., 0., -0.5, -1., -1.5, -2., -3., -4., -6.,
+            ];
+            for group in 0..4 {
+                let code = b[group];
+                let scale = if code >= 0x7f {
+                    f32::NAN
+                } else {
+                    let exponent = (code >> 3) as u32;
+                    let mantissa = (code & 7) as f32;
+                    if exponent == 0 {
+                        mantissa / 512.0
+                    } else {
+                        (1.0 + mantissa / 8.0) * f32::from_bits((exponent + 120) << 23)
+                    }
+                };
+                for lane in 0..8 {
+                    let pair = b[4 + group * 8 + lane];
+                    out[group * 16 + lane] = scale * E2M1[(pair & 15) as usize];
+                    out[group * 16 + lane + 8] = scale * E2M1[(pair >> 4) as usize];
+                }
+            }
+        }
         QuantType::Q2_0 => {
             let d = little_half(b);
             for (i, value) in out.iter_mut().enumerate() {
@@ -1044,7 +1085,10 @@ mod avx512_k_tests {
             assert_eq!(dot_k_wide(ty, &bytes, &input), weights[lane]);
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
-                assert_eq!(unsafe { dot_k_avx2_wide(ty, &bytes, &input) }, weights[lane]);
+                assert_eq!(
+                    unsafe { dot_k_avx2_wide(ty, &bytes, &input) },
+                    weights[lane]
+                );
             }
         }
     }
@@ -1174,6 +1218,99 @@ mod avx512_k_tests {
             {
                 assert_eq!(dot_kernel(ty, 512), "avx512f_bw_dq_fma_k_quant");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_tests {
+    use super::*;
+    fn reference(scale: u8, code: u8) -> f32 {
+        let magnitude = [0.0f64, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(code & 7) as usize];
+        let sign = if code & 8 == 0 { 1.0 } else { -1.0 };
+        let exponent = (scale >> 3) as i32;
+        let mantissa = (scale & 7) as f64;
+        let factor = if exponent == 0 {
+            mantissa * 2f64.powi(-9)
+        } else {
+            (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 7)
+        };
+        (sign * magnitude * factor) as f32
+    }
+    #[test]
+    fn nvfp4_all_unsigned_scales_and_codes_follow_64_value_block_layout() {
+        assert_eq!(QuantType::try_from(40).unwrap(), QuantType::NVFP4);
+        assert_eq!(QuantType::NVFP4.row_bytes(128).unwrap(), 72);
+        for scale in 0u8..127 {
+            let mut packed = vec![0; 36];
+            packed[..4].copy_from_slice(&[
+                scale,
+                (scale + 1) % 127,
+                (scale + 2) % 127,
+                (scale + 3) % 127,
+            ]);
+            for group in 0..4 {
+                for lane in 0..8 {
+                    packed[4 + group * 8 + lane] = lane as u8 | ((lane + 8) as u8) << 4;
+                }
+            }
+            let mut decoded = vec![0.; 64];
+            decode_row(QuantType::NVFP4, &packed, &mut decoded).unwrap();
+            let expected = (0..64)
+                .map(|i| reference(packed[i / 16], (i % 16) as u8))
+                .collect::<Vec<_>>();
+            assert_eq!(decoded, expected);
+            let input = (0..64)
+                .map(|i| ((i * 11 % 37) as f32 - 18.) / 16.)
+                .collect::<Vec<_>>();
+            let expected_dot: f32 = expected.iter().zip(&input).map(|(a, b)| a * b).sum();
+            assert_eq!(
+                dot_scalar(QuantType::NVFP4, &packed, &input).unwrap(),
+                expected_dot
+            );
+        }
+        // More than one block and an intentionally unaligned slice exercise
+        // the selected SIMD path as well as scalar accumulation.
+        let mut bytes = vec![0u8];
+        let mut reference_values = Vec::new();
+        for block in 0..8 {
+            let scales = [1 + block as u8, 0x30, 0x38, 0x7e];
+            bytes.extend_from_slice(&scales);
+            let start = reference_values.len();
+            reference_values.resize(start + 64, 0.);
+            for group in 0..4 {
+                for lane in 0..8 {
+                    let lo = ((block + lane + group) % 16) as u8;
+                    let hi = ((block * 3 + lane + 8) % 16) as u8;
+                    bytes.push(lo | (hi << 4));
+                    reference_values[start + group * 16 + lane] = reference(scales[group], lo);
+                    reference_values[start + group * 16 + lane + 8] = reference(scales[group], hi);
+                }
+            }
+        }
+        let x = (0..512)
+            .map(|i| ((i * 7 % 31) as f32 - 15.) / 32.)
+            .collect::<Vec<_>>();
+        let expected: f64 = reference_values
+            .iter()
+            .zip(&x)
+            .map(|(a, b)| *a as f64 * *b as f64)
+            .sum();
+        let actual = dot(QuantType::NVFP4, &bytes[1..], &x).unwrap();
+        assert!(
+            (actual as f64 - expected).abs() < 0.01,
+            "{actual} != {expected}"
+        );
+    }
+    #[test]
+    fn nvfp4_invalid_unsigned_scales_and_incomplete_blocks_fail_closed() {
+        assert!(QuantType::NVFP4.row_bytes(96).is_err());
+        assert!(decode_row(QuantType::NVFP4, &[0; 35], &mut [0.; 64]).is_err());
+        for bad in 0x7fu8..=0xff {
+            let mut bytes = [0u8; 36];
+            bytes[3] = bad;
+            assert!(decode_row(QuantType::NVFP4, &bytes, &mut [0.; 64]).is_err());
+            assert!(dot(QuantType::NVFP4, &bytes, &[0.; 64]).is_err());
         }
     }
 }

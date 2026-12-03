@@ -7,6 +7,10 @@ text paths. The HTTP catalogue admits validated dense and MoE checkpoints.
 The `qwen35` adapter initially supports CPU and hybrid execution; resident
 Vulkan execution remains specific to the other implemented families.
 
+The [DR-Tulu2 research profile](DR-TULU2.md) documents its pinned Qwen3.5
+template, reasoning/tool loop and bounded CPU specialist settings, with separate
+header, synthetic execution and pretrained-validation scopes.
+
 The [experimental performance lab](PERFORMANCE-LAB.md) adds opt-in MiniCPM5 MoE,
 sparse QSA attention, prompt-lookup and learned DSpark reference execution.
 MiniCPM5 requires its build feature and supports CPU/hybrid. Automatic backend
@@ -434,6 +438,10 @@ output inside the context: a 16,384-token window with 4,096 output tokens leaves
 12,288 for the rendered system prompt, tool schemas, history and code. The
 `/api/context` endpoint counts the actual rendered template and tokenizer.
 Oversized requests fail before admission; there is no silent history truncation.
+For an explicit client-controlled replacement, [context compaction](CONTEXT-COMPACTION.md)
+accepts a reviewed summary or generates one with the selected native model,
+while preserving instructions and recent complete turns and enforcing actual
+token savings and the next request’s context budget.
 
 The existing `nextora-cli context` repository excerpt tool can still prepare
 bounded query-focused source excerpts. It does not run repository code or make
@@ -484,6 +492,8 @@ requested tools and sends their results back.
 | `GET /v1/status` | Runtime, memory/cache counters and active/queued requests |
 | `POST /v1/chat/completions` | Text/tool completion, JSON or SSE |
 | `POST /api/context` | Exact prompt/output context check |
+| `POST /api/context/compact` | Apply an explicit caller summary with exact token-budget checks |
+| `POST /api/context/summarize` | Generate a bounded local summary, then validate and return compacted history |
 | `POST /api/models/load` | Idle-only model switch using a catalogue ID |
 
 The catalogue checks complete shards and supported geometry. The configuration

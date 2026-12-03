@@ -1,0 +1,136 @@
+{
+  "date": "2026-12-03",
+  "scope": "Pinned official DR-Tulu2 template/tool protocol and synthetic native Qwen3.5 HTTP execution",
+  "rust": {
+    "command": "cargo test --locked -p nextora-engine --lib dr_tulu2 -- --nocapture",
+    "passed": 4,
+    "ignored": 1,
+    "reference_cases": 10,
+    "scope": "source hashes, independent Jinja parity, active research reasoning boundary and tool round trips"
+  },
+  "http": {
+    "schema": "nextora.dr-tulu2.protocol-validation.v1",
+    "checks_passed": 5,
+    "checks": [
+      "Actual native Qwen3.5 CPU runtime loads the synthetic checkpoint with the unmodified DR template",
+      "Source-rendered XML tool output becomes the exact function name/string arguments plus preserved reasoning",
+      "Returned assistant reasoning/call IDs plus client tool results resume through the real template and native model",
+      "SSE reports separated reasoning and indexed OpenAI function-call deltas",
+      "Invalid tool-result IDs and explicit reasoning deletion are rejected"
+    ],
+    "binary_sha256": "c22090894fbd41c364be33948643ad366f96869f739bbe667e8e9ea09209adc5",
+    "official_template_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+    "backend": "native Qwen3.5 CPU on synthetic weights",
+    "limits": [
+      "No pretrained DR-Tulu2 inference or model-quality verification.",
+      "No real tool execution, live search, external client or physical GPU benchmark.",
+      "Pinned GGUF header validation is a separate opt-in test."
+    ]
+  },
+  "initial_independent_reference": {
+    "status": "passed",
+    "template_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+    "reference": "Python Jinja2 3.1.6 with Transformers default tojson",
+    "canonical_json_map_order": true,
+    "cases": [
+      "plain_nonreasoning",
+      "plain_reasoning",
+      "system_and_history",
+      "tools_initial",
+      "tool_result",
+      "parallel_tool_results"
+    ],
+    "elapsed_seconds": 30.03246380099972,
+    "exit_code": 0,
+    "scope": "Prompt render byte parity; text and tool histories only, no inference or image support"
+  },
+  "real_header": {
+    "repo": "bartowski/allenai_DR-Tulu2-4B-GGUF",
+    "revision": "71847f39f71b2c9efa2eb76676c599f008e8fd22",
+    "url": "https://huggingface.co/bartowski/allenai_DR-Tulu2-4B-GGUF/resolve/71847f39f71b2c9efa2eb76676c599f008e8fd22/allenai_DR-Tulu2-4B-Q6_K.gguf",
+    "filename": "allenai_DR-Tulu2-4B-Q6_K.gguf",
+    "file_bytes": 3689876672,
+    "header_bytes": 10966208,
+    "header_sha256": "8a4b75d7a6bb58c205d19e25074ed1159bf7d5c7999f04de76193cb4a7cf882f",
+    "metadata": {
+      "general.architecture": "qwen35",
+      "general.type": "model",
+      "general.name": "DR Tulu2 4B",
+      "general.basename": "DR-Tulu2",
+      "general.size_label": "4B",
+      "general.license": "apache-2.0",
+      "general.base_model.count": 1,
+      "general.base_model.0.name": "Qwen3.5 4B",
+      "general.base_model.0.organization": "Qwen",
+      "general.base_model.0.repo_url": "https://huggingface.co/Qwen/Qwen3.5-4B",
+      "general.dataset.count": 3,
+      "general.dataset.0.name": "Dr Tulu2 Web",
+      "general.dataset.0.organization": "Allenai",
+      "general.dataset.0.repo_url": "https://huggingface.co/allenai/dr-tulu2-web",
+      "general.dataset.1.name": "Dr Tulu2 Science",
+      "general.dataset.1.organization": "Allenai",
+      "general.dataset.1.repo_url": "https://huggingface.co/allenai/dr-tulu2-science",
+      "general.dataset.2.name": "Dr Tulu2 Finance",
+      "general.dataset.2.organization": "Allenai",
+      "general.dataset.2.repo_url": "https://huggingface.co/allenai/dr-tulu2-finance",
+      "qwen35.block_count": 32,
+      "qwen35.context_length": 262144,
+      "qwen35.embedding_length": 2560,
+      "qwen35.feed_forward_length": 9216,
+      "qwen35.attention.head_count": 16,
+      "qwen35.attention.head_count_kv": 4,
+      "qwen35.rope.freq_base": 10000000.0,
+      "qwen35.attention.layer_norm_rms_epsilon": 9.999999974752427e-07,
+      "qwen35.attention.key_length": 256,
+      "qwen35.attention.value_length": 256,
+      "qwen35.ssm.conv_kernel": 4,
+      "qwen35.ssm.state_size": 128,
+      "qwen35.ssm.group_count": 16,
+      "qwen35.ssm.time_step_rank": 32,
+      "qwen35.ssm.inner_size": 4096,
+      "qwen35.full_attention_interval": 4,
+      "qwen35.rope.dimension_count": 64,
+      "chat_template_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+      "general.quantization_version": 2,
+      "general.file_type": 18,
+      "quantize.imatrix.file": "allenai_DR-Tulu2-4B-imatrix.gguf",
+      "quantize.imatrix.dataset": "allenai_DR-Tulu2-4B-calibration-v6.txt",
+      "quantize.imatrix.entries_count": 200,
+      "quantize.imatrix.chunks_count": 550
+    },
+    "scope": "Header bytes only; no tensor payload, full-file integrity, numerical or performance validation.",
+    "tensor_count": 378,
+    "tensor_type_counts": {
+      "0": 201,
+      "14": 108,
+      "8": 69
+    },
+    "native_validation_status": "Passed on the combined native branch after the fused qwen35 adapter was integrated: 378 tensors, tokenizer and the exact pinned template accepted; context 8192 and one state slot used for conservative planning only.",
+    "native_validation_command": "NEXTORA_DR_TULU2_HEADER_MANIFEST=<captured-header-directory>/manifest.json cargo test --locked -p nextora-engine --all-features --lib dr_tulu2_real_header -- --ignored --nocapture",
+    "native_validation_result": {
+      "passed": 1,
+      "failed": 0,
+      "context_used_for_planning": 8192,
+      "state_slots": 1,
+      "dense_page_allowance_bytes": 3678910464,
+      "state_reserve_bytes": 1301331968,
+      "scope": "Header geometry/tokenizer/template and conservative planning only; no pretrained weight inference, full-file integrity or state allocation."
+    },
+    "observed_rejections": [
+      "qwen35.attention.recurrent_layers (addressed by parent commit 7ab8d53)",
+      "missing blk.0.attn_qkv.weight: published conversion uses fused attn_qkv_gate and ssm_beta_alpha (separate integrated adapter work)"
+    ]
+  },
+  "source_sha256": {
+    "crates/nextora-engine/src/dr_tulu2_tests.rs": "ed9631748fb8b10ac637e1fdb544623d70b604231b792991407d589c8b414b83",
+    "scripts/reference-dr-tulu2.py": "b5e5548dfabf1ba32b1006279f721d9112579f431399071aad1006dcda6cbb83",
+    "scripts/validate-dr-tulu2.py": "e559d0e1da2b02d0f760c736184f45c65194e28c21ea30c1ce64c377aa34e425",
+    "scripts/fetch-dr-tulu2-header.py": "278a03c3c73396ec574b8f1400ccbddbe3aae0cefce485794a86c1d229d2add3",
+    "tests/fixtures/dr-tulu2/cases.json": "17a6aad40fbae53a464b50cc8d06d315a4b164da62659b71e72795b53141db88",
+    "tests/fixtures/dr-tulu2/source.json": "536fac446f16c6653b96c43afe94acec12ae3d8e0f23ae1b6354de63def2b5c9"
+  },
+  "outstanding": [
+    "Pretrained DR-Tulu2 inference and full-file integrity were not attempted.",
+    "No real web/terminal service, external research-client, Windows/WSL or physical GPU result."
+  ]
+}

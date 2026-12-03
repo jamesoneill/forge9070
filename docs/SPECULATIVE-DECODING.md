@@ -84,6 +84,11 @@ before drawing throughput conclusions.
 
 ## Learned DSpark is a separate experiment
 
+Native trained-head Qwen35 MTP is available separately through
+`mtp-generate` in builds with `experimental-mtp`, with its own
+recurrent rollback and hidden-state contract. See [MTP.md](MTP.md). The
+prompt-lookup command's architecture table above describes only `speculate`.
+
 The `dspark-generate` command loads the native learned Qwen3 DSpark backbone,
 Markov head and confidence head described in [DSPARK.md](DSPARK.md). It has a
 separate checkpoint converter, target-feature contract and draft memory reserve.

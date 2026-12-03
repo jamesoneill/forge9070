@@ -19,6 +19,21 @@ Legacy Strata cross-implementation tests were removed with the retired
 runtime. Future native graph additions need independent reference vectors,
 full model-file validation, and hardware tests separately.
 
+## Olmicro CPU checks
+
+```bash
+cargo test --locked -p nextora-engine olmicro
+python scripts/test-convert-olmicro.py
+```
+
+The three tiny Olmicro fixtures preserve F32/F16/BF16 weights and compare native
+CPU logits, hidden states, attention KV and Gated DeltaNet recurrence against
+independent full-sequence NumPy equations. A separately executed, pinned Ai2
+reference matches those synthetic goldens; the published tokenizer passes
+103,607 cases. The real 275M checkpoint's header is checked without its weights.
+See [scope and reproduction](../docs/olmicro.md); pretrained quality and Radeon
+performance remain unverified. Regeneration and converter tests require NumPy.
+
 ## Experimental model and execution checks
 
 ```bash
