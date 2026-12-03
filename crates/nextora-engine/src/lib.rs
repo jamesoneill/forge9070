@@ -11,6 +11,7 @@ pub mod dspark;
 // Preserve the existing bounded, tracked-only repository context packer.
 #[path = "../../../src/code_context.rs"]
 pub mod context;
+pub mod context_compaction;
 pub mod gguf;
 pub mod insight;
 pub mod inkling_plan;
