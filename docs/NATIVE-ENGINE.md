@@ -434,6 +434,10 @@ output inside the context: a 16,384-token window with 4,096 output tokens leaves
 12,288 for the rendered system prompt, tool schemas, history and code. The
 `/api/context` endpoint counts the actual rendered template and tokenizer.
 Oversized requests fail before admission; there is no silent history truncation.
+For an explicit client-controlled replacement, [context compaction](CONTEXT-COMPACTION.md)
+accepts a reviewed summary or generates one with the selected native model,
+while preserving instructions and recent complete turns and enforcing actual
+token savings and the next request’s context budget.
 
 The existing `nextora-cli context` repository excerpt tool can still prepare
 bounded query-focused source excerpts. It does not run repository code or make
@@ -484,6 +488,8 @@ requested tools and sends their results back.
 | `GET /v1/status` | Runtime, memory/cache counters and active/queued requests |
 | `POST /v1/chat/completions` | Text/tool completion, JSON or SSE |
 | `POST /api/context` | Exact prompt/output context check |
+| `POST /api/context/compact` | Apply an explicit caller summary with exact token-budget checks |
+| `POST /api/context/summarize` | Generate a bounded local summary, then validate and return compacted history |
 | `POST /api/models/load` | Idle-only model switch using a catalogue ID |
 
 The catalogue checks complete shards and supported geometry. The configuration

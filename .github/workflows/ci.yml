@@ -45,6 +45,7 @@ jobs:
         shell: bash
         run: |
           python scripts/validate-native-api.py --help
+          python scripts/validate-context-compaction.py --help
           python scripts/validate-native-ui.py --help
           python scripts/validate-native-gpu-api.py --help
           python scripts/benchmark-concurrency.py --help
@@ -129,6 +130,8 @@ jobs:
         run: python scripts/validate-nextora.py --binary target/release/${{ matrix.executable }} --frontend target/release/${{ matrix.frontend }} --output artifacts/ci-cli.json
       - name: Check HTTP, streaming, queues and cancellation
         run: python scripts/validate-native-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-api.json
+      - name: Check explicit native context compaction and summarization
+        run: python scripts/validate-context-compaction.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-context-compaction.json
       - name: Check on-demand model routing and eviction
         run: python scripts/validate-native-router.py --binary target/release/${{ matrix.executable }} --backend cpu --output artifacts/ci-router-cpu.json
       - name: Check per-model tuning worker and saved-result lifecycle
