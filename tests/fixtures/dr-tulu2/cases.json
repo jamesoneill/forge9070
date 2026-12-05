@@ -1,0 +1,703 @@
+{
+  "source_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+  "reference": "Python Jinja2 3.1.6",
+  "scope": "Original protocol cases rendered with pinned upstream template; no pretrained inference.",
+  "cases": [
+    {
+      "name": "plain_reasoning",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": []
+      },
+      "expected": "<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    },
+    {
+      "name": "plain_nonreasoning",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": []
+      },
+      "expected": "<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    },
+    {
+      "name": "instruction_roles_and_text_parts",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Be precise.",
+            "role": "system"
+          },
+          {
+            "content": "Cite inspected sources.",
+            "role": "developer"
+          },
+          {
+            "content": [
+              {
+                "text": "Find ",
+                "type": "text"
+              },
+              {
+                "text": "café records.",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe precise.\n\nCite inspected sources.<|im_end|>\n<|im_start|>user\nFind café records.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    },
+    {
+      "name": "official_query_only_tools",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    },
+    {
+      "name": "search_output_round_trip",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "reasoning_content": "Find primary sources first.",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"query\": \"observatory café <history> \\\"1890\\\"\"}",
+                  "name": "search"
+                },
+                "id": "c1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Candidate URL: https://example.org/archive",
+            "role": "tool",
+            "tool_call_id": "c1"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\nFind primary sources first.\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\nobservatory café <history> \"1890\"\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nCandidate URL: https://example.org/archive\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+      "wire_output": "<think>\nFind primary sources first.\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\nobservatory café <history> \"1890\"\n</parameter>\n</function>\n</tool_call>",
+      "expected_calls": [
+        {
+          "arguments": {
+            "query": "observatory café <history> \"1890\""
+          },
+          "name": "search"
+        }
+      ],
+      "expected_reasoning": "Find primary sources first."
+    },
+    {
+      "name": "terminal_literal_values",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "reasoning_content": "Read the original lines.",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"command\": \"browse https://example.org/archive | rg -n '1890|café'\"}",
+                  "name": "webterminal"
+                },
+                "id": "c1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "18: The observatory opened in 1890.",
+            "role": "tool",
+            "tool_call_id": "c1"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\nRead the original lines.\n</think>\n\n<tool_call>\n<function=webterminal>\n<parameter=command>\nbrowse https://example.org/archive | rg -n '1890|café'\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n18: The observatory opened in 1890.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+      "wire_output": "<think>\nRead the original lines.\n</think>\n\n<tool_call>\n<function=webterminal>\n<parameter=command>\nbrowse https://example.org/archive | rg -n '1890|café'\n</parameter>\n</function>\n</tool_call>",
+      "expected_calls": [
+        {
+          "arguments": {
+            "command": "browse https://example.org/archive | rg -n '1890|café'"
+          },
+          "name": "webterminal"
+        }
+      ],
+      "expected_reasoning": "Read the original lines."
+    },
+    {
+      "name": "parallel_tools_and_responses",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          },
+          {
+            "content": null,
+            "reasoning_content": "Compare two records.",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"query\": \"true\"}",
+                  "name": "search"
+                },
+                "id": "a",
+                "type": "function"
+              },
+              {
+                "function": {
+                  "arguments": "{\"command\": \"1\"}",
+                  "name": "webterminal"
+                },
+                "id": "b",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Candidate one.",
+            "role": "tool",
+            "tool_call_id": "a"
+          },
+          {
+            "content": "Candidate two.",
+            "role": "tool",
+            "tool_call_id": "b"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\nCompare two records.\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\ntrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=webterminal>\n<parameter=command>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nCandidate one.\n</tool_response>\n<tool_response>\nCandidate two.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+      "wire_output": "<think>\nCompare two records.\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\ntrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=webterminal>\n<parameter=command>\n1\n</parameter>\n</function>\n</tool_call>",
+      "expected_calls": [
+        {
+          "arguments": {
+            "query": "true"
+          },
+          "name": "search"
+        },
+        {
+          "arguments": {
+            "command": "1"
+          },
+          "name": "webterminal"
+        }
+      ],
+      "expected_reasoning": "Compare two records."
+    },
+    {
+      "name": "active_research_loop_preserves_both_reasoning_steps",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          },
+          {
+            "content": "",
+            "reasoning_content": "FIRST_RESEARCH_PLAN",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"query\": \"observatory\"}",
+                  "name": "search"
+                },
+                "id": "a",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "URL https://example.org/archive",
+            "role": "tool",
+            "tool_call_id": "a"
+          },
+          {
+            "content": "",
+            "reasoning_content": "SECOND_RESEARCH_PLAN",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"command\": \"browse https://example.org/archive | head -n 40\"}",
+                  "name": "webterminal"
+                },
+                "id": "b",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Opened in 1890.",
+            "role": "tool",
+            "tool_call_id": "b"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\nFIRST_RESEARCH_PLAN\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\nobservatory\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nURL https://example.org/archive\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nSECOND_RESEARCH_PLAN\n</think>\n\n<tool_call>\n<function=webterminal>\n<parameter=command>\nbrowse https://example.org/archive | head -n 40\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nOpened in 1890.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    },
+    {
+      "name": "older_user_query_reasoning_follows_official_template",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Earlier question.",
+            "role": "user"
+          },
+          {
+            "content": "Earlier answer.",
+            "reasoning_content": "OLD_QUERY_REASONING",
+            "role": "assistant"
+          },
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nEarlier question.<|im_end|>\n<|im_start|>assistant\nEarlier answer.<|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    },
+    {
+      "name": "literal_content_reasoning_markup",
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true
+        },
+        "max_tokens": 32,
+        "messages": [
+          {
+            "content": "Research the observatory records.",
+            "role": "user"
+          },
+          {
+            "content": "<think>INLINE_RESEARCH_PLAN</think>\n\n",
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"query\": \"archive\"}",
+                  "name": "search"
+                },
+                "id": "c1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Result.",
+            "role": "tool",
+            "tool_call_id": "c1"
+          }
+        ],
+        "model": "dr-tulu2-protocol-fixture",
+        "tools": [
+          {
+            "function": {
+              "description": "Find candidate web sources for a query.\n\nUse this for discovery. The returned titles and snippets help select\ncandidate URLs, but must not be treated as verified source evidence.",
+              "name": "search",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "description": "Focused web search query.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Open a source URL and inspect its page contents with a terminal pipeline.\n\nUse this after search: a search snippet is only a lead. Inspect the\nsource itself with commands such as `browse <url> | rg -n -i pattern`.",
+              "name": "webterminal",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "A browse command, optionally followed by a pipeline.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Find candidate web sources for a query.\\n\\nUse this for discovery. The returned titles and snippets help select\\ncandidate URLs, but must not be treated as verified source evidence.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"description\": \"Focused web search query.\", \"type\": \"string\"}}, \"required\": [\"query\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"Open a source URL and inspect its page contents with a terminal pipeline.\\n\\nUse this after search: a search snippet is only a lead. Inspect the\\nsource itself with commands such as `browse <url> | rg -n -i pattern`.\", \"name\": \"webterminal\", \"parameters\": {\"properties\": {\"command\": {\"description\": \"A browse command, optionally followed by a pipeline.\", \"type\": \"string\"}}, \"required\": [\"command\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nResearch the observatory records.<|im_end|>\n<|im_start|>assistant\n<think>\nINLINE_RESEARCH_PLAN\n</think>\n\n<tool_call>\n<function=search>\n<parameter=query>\narchive\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nResult.\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    }
+  ]
+}

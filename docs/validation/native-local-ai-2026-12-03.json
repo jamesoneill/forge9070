@@ -1,0 +1,207 @@
+{
+  "schema": "nextora.native_local_ai_completion.v1",
+  "date": "2026-12-03",
+  "status": "passed_with_explicit_scope_limits",
+  "source_commit": "eaebdf583cdc81844866d9c084fe39b787b21364",
+  "baseline_main": "9c5af15eea3a6833d57fbbc00a3a3b1af7be5fa0",
+  "environment": {
+    "os": "Linux",
+    "machine": "x86_64",
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+    "python": "3.12.16",
+    "numpy_for_converter_tests": "2.3.5",
+    "backend": "native CPU",
+    "vulkan_driver_available": false
+  },
+  "binary": {
+    "sha256": "4d92178033b47556d61913147870567e22be747a76977d51fa1cab824f535329",
+    "source_commit": "2be15da6d9ca08f4a33d2f8aad2a5190f42d0c44",
+    "features": "all",
+    "note": "Later integration commits add test modules, CLI validation, documentation and a smaller synthetic NVFP4 fixture; production runtime source is unchanged."
+  },
+  "rust": {
+    "default": {
+      "command": "CARGO_INCREMENTAL=0 cargo test --locked -p nextora-engine --lib --bins --quiet",
+      "source_commit": "811113844fe2bf6cdf0b5a8796e822c9e9816ad2",
+      "passed": 291,
+      "failed": 0,
+      "ignored": 54
+    },
+    "all_features": {
+      "command": "CARGO_INCREMENTAL=0 cargo test --locked -p nextora-engine --all-features --lib --bins --quiet",
+      "source_commit": "eaebdf583cdc81844866d9c084fe39b787b21364",
+      "passed": 309,
+      "failed": 0,
+      "ignored": 57
+    },
+    "build": {
+      "command": "CARGO_INCREMENTAL=0 cargo build --locked -p nextora-engine --all-features --bin nextora --quiet",
+      "status": "passed"
+    }
+  },
+  "focused_cli_http": {
+    "decision": {
+      "command": "python scripts/validate-native-decision.py --binary target/debug/nextora --backend cpu --output artifacts/final-native-decision.json",
+      "passed": 9,
+      "checks": [
+        "Authentication and strict validation precede cold loading",
+        "Preview runs the native bidirectional classifier and releases its lease without loading the target",
+        "Rejected classifier summarization leaves its only managed decision slot usable",
+        "Automatic chat uses the selected specialist and reports concrete model plus native decision provenance",
+        "Noncausal decision checkpoints cannot be used as ordinary chat models",
+        "Overlong classifier questions fall back without truncating the user request",
+        "Explicit IDs bypass classification and all request leases are released",
+        "Tied model label scores select the configured fallback",
+        "Checkpoint label IDs must match the exact rendered assistant-prefix tokenization"
+      ]
+    },
+    "compaction": {
+      "command": "python scripts/validate-context-compaction.py --binary target/debug/nextora --output artifacts/final-context-compaction.json",
+      "passed": 11,
+      "checks": [
+        "Both endpoints retain authentication and JSON content-type enforcement",
+        "Caller summary preserves instructions and complete suffix; counts match real template/tokenizer",
+        "Strict typed fields, protected turns and tool-call pairing reject unsafe compaction",
+        "Nonshrinking and over-budget results fail without returning replacement history",
+        "Caller compaction can rescue an oversized original prompt; ordinary chat never truncates it",
+        "Truncated automatic summaries fail and release admission/state for subsequent chat",
+        "Automatic summary executes the loaded native model and reports measured generation/token savings",
+        "Automatic mode rejects fabricated summaries and respects service/token/time limits",
+        "Summary input context and final compacted context are both independently bounded",
+        "Summary inference shares chat admission, queue bounds and disconnect cleanup",
+        "Router alias/cold loading uses existing residency policy; invalid input never loads and failed inference releases lease"
+      ]
+    },
+    "dr_tulu2": {
+      "command": "python scripts/validate-dr-tulu2.py --binary target/debug/nextora --output artifacts/final-dr-tulu2.json",
+      "passed": 5,
+      "checks": [
+        "Actual native Qwen3.5 CPU runtime loads the synthetic checkpoint with the unmodified DR template",
+        "Source-rendered XML tool output becomes the exact function name/string arguments plus preserved reasoning",
+        "Returned assistant reasoning/call IDs plus client tool results resume through the real template and native model",
+        "SSE reports separated reasoning and indexed OpenAI function-call deltas",
+        "Invalid tool-result IDs and explicit reasoning deletion are rejected"
+      ]
+    },
+    "inkling": {
+      "command": "python scripts/validate-inkling.py --binary target/debug/nextora --output artifacts/final-inkling.json",
+      "passed": 6,
+      "f32_token_ids": [
+        98,
+        78,
+        220,
+        78,
+        220,
+        78,
+        20,
+        20
+      ],
+      "nvfp4_token_ids": [
+        147
+      ],
+      "evidence": "native-inkling-cpu-2026-12-03.json"
+    },
+    "mtp": {
+      "command": "python scripts/validate-mtp.py --binary target/debug/nextora --output artifacts/final-mtp-cli-gate.json",
+      "passed": 5,
+      "generated_tokens": 12,
+      "baseline_greedy_tokens_equal": true,
+      "draft_proposals": 30,
+      "accepted_draft_tokens": 0,
+      "rejection_and_replay_events": 11,
+      "evidence": "mtp-cli-2026-12-03.json",
+      "scope": "CLI validates the real trained-head execution and rejection path; controlled unit tests cover full and partial acceptance. No speedup is claimed."
+    }
+  },
+  "converter_and_fixtures": {
+    "olmicro": {
+      "command": "python scripts/test-convert-olmicro.py",
+      "passed": 6,
+      "source_header_tensors": 192,
+      "formats": [
+        "F32",
+        "F16",
+        "BF16"
+      ],
+      "reference_evidence": "olmicro-reference-2026-12-03.json",
+      "tokenizer_evidence": "olmicro-tokenizer-2026-12-03.json"
+    },
+    "reproducibility": [
+      {
+        "command": "python scripts/make_inkling_fixture.py --check",
+        "files": 4,
+        "status": "passed"
+      },
+      {
+        "command": "python scripts/make_qwen35_fixture.py tests/fixtures/tiny-qwen35-mtp.gguf --mtp --check",
+        "status": "passed"
+      },
+      {
+        "command": "python scripts/make_qwen35_fused_fixture.py --check",
+        "files": 2,
+        "status": "passed"
+      }
+    ]
+  },
+  "pinned_header_checks": {
+    "scope": "Only bounded metadata, tokenizer, template and tensor-descriptor bytes; no pretrained tensor payloads executed and no full-file integrity verified.",
+    "tdecision": {
+      "command": "NEXTORA_TDECISION_HEADER_MANIFEST=<captured-header>/manifest.json cargo test --locked -p nextora-engine --all-features --lib tdecision_header_tests -- --include-ignored --nocapture",
+      "passed": 2,
+      "tensors": 285,
+      "labels": 256,
+      "exact_prefix_extension_checks": 768,
+      "evidence": "tdecision-header-2026-12-03.json"
+    },
+    "dr_tulu2": {
+      "command": "NEXTORA_DR_TULU2_HEADER_MANIFEST=<captured-header>/manifest.json cargo test --locked -p nextora-engine --all-features --lib dr_tulu2_real_header -- --ignored --nocapture",
+      "passed": 1,
+      "tensors": 378,
+      "evidence": "dr-tulu2-protocol-2026-12-03.json"
+    },
+    "inkling": {
+      "command": "NEXTORA_INKLING_HEADER_DIR=<captured-header> cargo test --locked -p nextora-engine --all-features --lib inkling_real_mainline_header -- --ignored --nocapture",
+      "passed": 1,
+      "tensors": 744,
+      "nvfp4_tensors": 40,
+      "evidence": "native-inkling-cpu-2026-12-03.json"
+    }
+  },
+  "availability": {
+    "decision": "Native noncausal Qwen35 classification on CPU with explicit fallback and bounded shared routing.",
+    "compaction": "Explicit caller-supplied summary or opt-in native CPU/Vulkan summary generation under existing service admission.",
+    "dr_tulu2": "Native Qwen35 CPU checkpoint-format and research protocol integration; the caller supplies actual tool execution.",
+    "mtp": "experimental-mtp; trained single NextN head, exact greedy CPU/hybrid CLI only.",
+    "olmicro": "CPU base continuation with strict local safetensors-to-GGUF conversion; no fabricated chat template.",
+    "inkling": "experimental-inkling2; native fixed-loop text CPU execution and GGUF NVFP4; no Vulkan/hybrid, vision or direct raw-NVFP4 safetensors import."
+  },
+  "limitations": [
+    "Synthetic fixtures establish numerical and protocol behavior, not pretrained model quality or throughput.",
+    "No physical RX 9070 XT, ROCm, Windows or WSL2 execution was performed locally in this integration run.",
+    "No Vulkan ICD is installed in this executor; software Vulkan correctness and hosted Windows checks are separate CI results.",
+    "No inference speedup, consumer-GPU fit, real research-tool execution or full pretrained checkpoint parity is claimed.",
+    "A full Olmicro checkpoint download was rejected by automatic approval review under the earlier no-large-download research scope; it was not retried.",
+    "Managed memory reservations are conservative planning allowances, not a guarantee for whole-process RSS."
+  ],
+  "github_ci": {
+    "recorded_in_this_local_snapshot": false,
+    "url": "https://github.com/jamesoneill/forge9070/pull/34/checks",
+    "note": "Use checks attached to the final remote commit; an earlier green compaction-only run does not establish combined-branch CI."
+  },
+  "production_source_sha256": {
+    "crates/nextora-engine/src/autotune.rs": "f5d6773c93ae303c549c3dab0f75a844770f973231c96e0aa80f7b0b389cd069",
+    "crates/nextora-engine/src/qwen35.rs": "ae011b9d0f9bb106aee27faa7f9f6f19b41812c4bf9c4cabbdb4fedb2ea1459c",
+    "crates/nextora-engine/src/qwen35_decision.rs": "bbcd066b558cb9715f48465c7b46f9b8567f536f77b7ff8d067567b3d5c2a775",
+    "crates/nextora-engine/src/routing.rs": "1f79ab35df64aa0947b9f30e1ce08342d4f13d0b82b77d9449172fff5f3551af",
+    "crates/nextora-engine/src/server/decision.rs": "a23af8a6eec1ed4eb519860ed640849d1f61b62cc5c0336297789c57374e2ef5",
+    "crates/nextora-engine/src/server/compaction.rs": "c924463f3e78b48b9a0b3661db26db91e710bc3dc53242e99dec3059b5b91670",
+    "crates/nextora-engine/src/server/router.rs": "3e36889a55dc67dc5425a4dc9a2ee72adc40c44e5ba9bd95ae733b0e91947ae6",
+    "crates/nextora-engine/src/runtime.rs": "1ad8bd2a0cb63b61eedd7d796096e2c8dac6550244591e2d5ff54ae28323432b",
+    "crates/nextora-engine/src/runtime_managed.rs": "0d1085337406125017b73e9b2fabc02f7e5e785bd57f5ce4d4f89a73e9c78d5f",
+    "crates/nextora-engine/src/mtp.rs": "d7a71efa0e1ba5511129b2b9aab5915491ddbdd88671afab54e3686007f48700",
+    "crates/nextora-engine/src/olmicro.rs": "042c364344150a4afd2bc88f0a3013c42bc824f88e42d2f002a0cdffff265f00",
+    "crates/nextora-engine/src/inkling.rs": "83c78f67ec586a61b722f8c675eb6b2eb203b92dc8633b638e6ce1e26def1450",
+    "crates/nextora-engine/src/quant.rs": "d868a311942169b1c8ba2ccbc92949305616188f473b4af50ca9edbdbacba029",
+    "crates/nextora-engine/src/tokenizer.rs": "db250da5a9126fa1f54843a88fbc6e1c1dd9cf72458f7e486fe9a14227f5e70b"
+  }
+}

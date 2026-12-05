@@ -1,0 +1,89 @@
+{
+  "date": "2026-12-03",
+  "scope": "Explicit caller and native-model context compaction; synthetic CPU execution only",
+  "rust_toolchain": "1.100.0",
+  "rust_tests": {
+    "command": "cargo test --locked -p nextora-engine --lib compaction -- --nocapture",
+    "passed": 9,
+    "failed": 0
+  },
+  "http": {
+    "schema": "nextora.context-compaction.validation.v1",
+    "passed": 11,
+    "checks": [
+      "Both endpoints retain authentication and JSON content-type enforcement",
+      "Caller summary preserves instructions and complete suffix; counts match real template/tokenizer",
+      "Strict typed fields, protected turns and tool-call pairing reject unsafe compaction",
+      "Nonshrinking and over-budget results fail without returning replacement history",
+      "Caller compaction can rescue an oversized original prompt; ordinary chat never truncates it",
+      "Truncated automatic summaries fail and release admission/state for subsequent chat",
+      "Automatic summary executes the loaded native model and reports measured generation/token savings",
+      "Automatic mode rejects fabricated summaries and respects service/token/time limits",
+      "Summary input context and final compacted context are both independently bounded",
+      "Summary inference shares chat admission, queue bounds and disconnect cleanup",
+      "Router alias/cold loading uses existing residency policy; invalid input never loads and failed inference releases lease"
+    ],
+    "seconds": 11.553,
+    "binary_sha256": "d1dec09fe159de77fd7b043fd14d952323b03d400469e463f0228e28afda96b8",
+    "limitations": [
+      "Synthetic native CPU execution, not pretrained summary quality.",
+      "No physical GPU, Windows or WSL performance/compatibility result.",
+      "Execution timeout is cooperative between native calls."
+    ]
+  },
+  "existing_api_regression": {
+    "version": "0.9.1",
+    "engine_version": "nextora-engine 0.2.1",
+    "binary_sha256": "d1dec09fe159de77fd7b043fd14d952323b03d400469e463f0228e28afda96b8",
+    "status": "passed",
+    "checks_passed": 30,
+    "checks": [
+      "Bearer authentication is enforced",
+      "Insight is authenticated and starts with truthful empty evidence",
+      "Catalogue exposes supported complete models and excludes malformed files",
+      "Native model execution returns exact nonstreaming output and usage",
+      "Insight exposes measured completed-request tokens without prompt or model text",
+      "Exact executed prefix is reused; the final sampled but unexecuted token is excluded",
+      "Changed conversation history resets state without reusing unrelated context",
+      "Context preview uses the actual model template and tokenizer",
+      "SSE has stable response identity, exact output and requested usage=False",
+      "SSE has stable response identity, exact output and requested usage=True",
+      "Stop strings are withheld from the response",
+      "Model mismatch, unsupported decoding controls, images and oversize reservations fail before inference",
+      "Actual prompt-plus-output overflow is rejected by preview and generation before admission",
+      "Model mutations require JSON transport",
+      "Failed model replacement restores the previous model and reopens admission",
+      "Idle model switching selects a different independently loaded model",
+      "Generated XML tool call becomes an OpenAI function call with an ID and JSON arguments",
+      "Assistant tool calls and matching tool results survive the next template turn",
+      "SSE function-call delta includes its index, ID and arguments",
+      "Literal reasoning/tool tags in code remain text when no matching protocol is active",
+      "Incremental SSE preserves Unicode and literal code across generated tokens",
+      "A stop crossing generated-token boundaries is withheld without truncating prior Unicode",
+      "Completed and rejected requests leave no admission permits behind",
+      "Capacity 1 removes a disconnected queued request before admission",
+      "Capacity1 executes real independent requests, queues overflow and admits waiting work after cancellation",
+      "Capacity1 cancellation releases active and queued resources",
+      "Capacity 4 removes a disconnected queued request before admission",
+      "Capacity4 executes real independent requests, queues overflow and admits waiting work after cancellation",
+      "Capacity4 cancellation releases active and queued resources",
+      "Waiting request deadline returns504 and removes its queue entry"
+    ],
+    "elapsed_seconds": 2.065571600000112,
+    "backend": "independent CPU runtime",
+    "gpu_tested": false,
+    "real_model_quality_tested": false,
+    "external_coding_client_tested": false,
+    "scope": "Actual HTTP/SSE/model execution, sequence reuse, model switching and1/4active admission with cancellation/timeout; synthetic fixtures only"
+  },
+  "source_sha256": {
+    "crates/nextora-engine/src/context_compaction.rs": "4604e633df504e797fe4a276f1975d26f086fb000f28eaf1e8c91b3201f05e61",
+    "crates/nextora-engine/src/server/compaction.rs": "03ed957f408b9d509a441d128acb6726f314f258736472699a774123ab83b732",
+    "crates/nextora-engine/src/server.rs": "fe02b084f19b1c2213cc0a0b54a17babbd7f81b9cf480d496a8e0f7b89dad09c",
+    "scripts/validate-context-compaction.py": "dedaa3c678a2434154591c5582913409a604ef09b78b48ec06aeb04612e62214"
+  },
+  "notes": [
+    "Debug executable was built and exercised; this record is not a release-performance benchmark.",
+    "CI and release workflows now run the harness, but their configured gates are not claimed as hosted passes here."
+  ]
+}

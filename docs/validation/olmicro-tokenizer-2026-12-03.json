@@ -1,0 +1,30 @@
+{
+  "automatic_bos_eos": false,
+  "cases": 103607,
+  "cases_sha256": "e2c2b2ac301ef18303ee95aef4c5051624f6395c0c4e5c37e2804c6eeef9d1e3",
+  "decoding_mismatches": 0,
+  "encoding_mismatches": 0,
+  "engine_version": "0.2.1",
+  "gguf_metadata_sha256": "4003620cd905847130f212cd29dba4e718fc603c4ba30ae2862d58b4943c4658",
+  "mismatch_examples": [],
+  "passed": true,
+  "pre_tokenizer": "olmicro",
+  "pre_tokenizer_override": null,
+  "scope": "published full-vocabulary raw tokenizer parity; no model-weight inference",
+  "source_pre_tokenizer": "olmicro",
+  "vocabulary_entries": 100352,
+  "reference": {
+    "source_model": "allenai/olmicro-275m-base",
+    "source_revision": "04437a6ce781aa9fbd3063f74d372cf7e1999c06",
+    "tokenizer_json_sha256": "18e309ad7f9c60037eaf26aca401a96128187cad2bdfa01a508dca7526bf6300",
+    "reference_implementation": "Hugging Face tokenizers from original published JSON",
+    "reference_version": "0.22.2",
+    "add_special_tokens": false,
+    "vocabulary_entries": 100278,
+    "base_vocabulary_entries": 100278,
+    "added_tokens": 22,
+    "cases": 103607,
+    "cases_sha256": "e2c2b2ac301ef18303ee95aef4c5051624f6395c0c4e5c37e2804c6eeef9d1e3",
+    "scope": "published tokenizer configuration and native GGUF reconstruction; no model-weight inference"
+  }
+}

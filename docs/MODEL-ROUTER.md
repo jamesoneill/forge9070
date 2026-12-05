@@ -5,16 +5,19 @@ one HTTP endpoint. A request can select an exact model ID or a configured task
 alias. Models load when first requested and remain resident while useful, within
 the configured memory and residency limits.
 
-This first implementation uses deterministic routing. It does not infer task
-quality from a model's self-reported confidence, train a router, or download
+Static aliases use deterministic routing. An optional trained CPU decision
+model can select among configured specialists; see [native decision routing](NATIVE-DECISION-ROUTING.md)
+for its label contract, fallback policy and evidence. Neither path downloads
 models in response to chat requests. Routing selects a whole model for a
 request; it is separate from expert selection inside a mixture-of-experts model
 and from the target/drafter relationship in speculative decoding.
 
 ## Compatibility
 
-Managed multi-model residency initially supports **dense `qwen3` checkpoints on
-the CPU or native Vulkan backend**. The normal single-model mode retains its
+Managed multi-model residency supports **dense `qwen3` checkpoints on
+the CPU or native Vulkan backend, and `qwen35` specialists on CPU**. Each model
+entry can set `backend` to `cpu` or `vulkan`; omitted values inherit the service
+setting. CPU specialists can coexist with a Vulkan model. The normal single-model mode retains its
 existing architecture support. A filename containing “Qwen” or the `.gguf`
 extension does not establish compatibility: Nextora still checks the complete
 checkpoint, tensor geometry, tokenizer and template.
@@ -126,28 +129,32 @@ again.
 | `idle_timeout_secs` | Idle eviction policy; default `300` seconds, with `0` disabling time-based expiry. |
 | `models` | Registered exact catalogue IDs and optional per-model configuration. |
 | `models[].ctx` | Context capacity, inherited from service settings if omitted. |
+| `models[].backend` | Optional `cpu` or `vulkan` override; permits CPU specialists alongside a Vulkan model. |
 | `models[].max_tokens` | Default output limit; when omitted, inherit the service limit clamped below that model's context capacity. |
 | `models[].parallel` | Per-model request-state/admission limit, inherited if omitted. |
 | `models[].pinned` | Keep a loaded model resident during automatic eviction; default `false`. |
 | `aliases` | Names mapped to ordered lists of registered exact model IDs. |
 | `default_model` | Destination for an explicit `"model":"auto"` request when no `auto` alias is defined. |
+| `decision` | Optional native CPU decision classifier, allowed specialists, label profile and fallback policy; see [decision routing](NATIVE-DECISION-ROUTING.md). |
 
 Model paths remain confined to the configured directory. The registry uses
 catalogue IDs, not arbitrary request-supplied filesystem paths or URLs. Alias
 targets must be registered models. Missing and unsupported models are errors.
 If a CLI argument or saved service profile also specifies a nonzero Vulkan
 allocation cap, it must agree with the router's explicit GPU budget. All
-resident models use the selected shared backend policy and GPU adapter.
+resident Vulkan models use the selected shared GPU adapter; CPU entries reserve
+host memory under the same manager.
 
 ## Request selection
 
 An exact registered ID always selects that model. An alias prefers a ready
 model among its configured destinations; otherwise it uses the configured
 order. Exact IDs take precedence over aliases. The client must still provide a
-nonempty `model` field. `auto` is an explicit alias/default selection mechanism,
-not a semantic prompt classifier.
+nonempty `model` field. Without a `decision` configuration, `auto` is an explicit
+alias/default selection mechanism. With that configuration, its dedicated alias
+invokes the native full-question decision classifier before selecting a specialist.
 
-This first routing policy uses readiness and configuration order. It does not
+The static alias policy uses readiness and configuration order. It does not
 inspect task meaning, tool support or tokenised context when choosing an alias
 destination. Request syntax is validated before routing; template, tokenizer
 and context checks run against the selected model afterward. If those checks

@@ -17,6 +17,8 @@ use crate::gguf::{Gguf, Tensor, Value};
 use crate::math;
 use crate::qwen38::{Qwen38, Qwen38State};
 use crate::qwen35::{Qwen35, Qwen35State};
+use crate::olmicro::{Olmicro, OlmicroState};
+use crate::inkling::{Inkling, InklingState};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -165,6 +167,8 @@ pub struct Model {
     executor: Arc<dyn MatvecExecutor>,
     qwen38: Option<Qwen38>,
     qwen35: Option<Qwen35>,
+    olmicro: Option<Olmicro>,
+    inkling: Option<Inkling>,
     config: Config,
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
@@ -240,6 +244,8 @@ pub struct Sequence {
     scratch: Scratch,
     qwen38: Option<Qwen38State>,
     qwen35: Option<Qwen35State>,
+    olmicro: Option<OlmicroState>,
+    inkling: Option<InklingState>,
 }
 
 impl Sequence {
@@ -250,6 +256,8 @@ impl Sequence {
     pub fn reset(&mut self) {
         self.rewind(0);
         if let Some(state) = &mut self.qwen35 { state.reset(); }
+        if let Some(state) = &mut self.olmicro { state.reset(); }
+        if let Some(state) = &mut self.inkling { state.reset(); }
         if let Some(state) = &mut self.qwen38 {
             state.reset();
         }
@@ -257,7 +265,9 @@ impl Sequence {
 
     /// The initialized cache prefix: token-major, then KV head, then coordinate.
     pub fn kv(&self, layer: usize) -> Option<(&[f32], &[f32])> {
+        if self.inkling.is_some() { return None; } // Ring buffers have no contiguous full prefix.
         if let Some(state) = &self.qwen35 { return state.kv(layer); }
+        if let Some(state) = &self.olmicro { return state.kv(layer); }
         if let Some(state) = &self.qwen38 {
             return state.kv(layer);
         }
@@ -269,6 +279,7 @@ impl Sequence {
     /// Recurrent convolution and matrix state, when this layer is DeltaNet.
     pub fn recurrent(&self, layer: usize) -> Option<(&[f32], &[f32])> {
         if let Some(state) = &self.qwen35 { return state.recurrent(layer); }
+        if let Some(state) = &self.olmicro { return state.recurrent(layer); }
         self.qwen38.as_ref()?.recurrent(layer)
     }
 
@@ -539,6 +550,15 @@ fn reject_unsupported_features(g: &Gguf, arch: &str) -> Result<()> {
 }
 
 impl Model {
+    pub(crate) fn is_decision_model(&self) -> bool {
+        self.qwen35.as_ref().is_some_and(|m| !m.architecture().causal_attention)
+    }
+
+    pub(crate) fn decision_logits(&self, tokens: &[u32], cancelled: impl Fn() -> bool) -> Result<Vec<f32>> {
+        self.qwen35.as_ref().context("native decision scoring requires a Qwen35 decision checkpoint")?
+            .decision_logits(tokens, cancelled)
+    }
+
     pub fn load(source: Arc<Gguf>, context: usize) -> Result<Self> {
         Self::load_with_executor(source, context, Arc::new(CpuMatvec))
     }
@@ -566,9 +586,17 @@ impl Model {
             .and_then(Value::as_str)
             .context("general.architecture must be a string")?
             .to_owned();
+        if architecture == "inkling2_loop" {
+            let inkling = Inkling::prepare(Arc::clone(&source), context, Arc::clone(&executor))?;
+            return Ok(Self { config:inkling.common_config().clone(), inkling:Some(inkling), qwen35:None, qwen38:None, olmicro:None, source, executor, layers:Vec::new(), output_norm:Vec::new(), output_tensor:String::new(), rope_inverse:Vec::new(), owner:Arc::new(()) });
+        }
         if architecture == "qwen35" {
             let qwen35 = Qwen35::prepare(Arc::clone(&source), context, Arc::clone(&executor))?;
-            return Ok(Self { config:qwen35.common_config().clone(), qwen35:Some(qwen35), qwen38:None, source, executor, layers:Vec::new(), output_norm:Vec::new(), output_tensor:String::new(), rope_inverse:Vec::new(), owner:Arc::new(()) });
+            return Ok(Self { config:qwen35.common_config().clone(), qwen35:Some(qwen35), qwen38:None, olmicro:None, inkling:None, source, executor, layers:Vec::new(), output_norm:Vec::new(), output_tensor:String::new(), rope_inverse:Vec::new(), owner:Arc::new(()) });
+        }
+        if architecture == "olmicro" {
+            let olmicro = Olmicro::prepare(Arc::clone(&source), context, Arc::clone(&executor))?;
+            return Ok(Self { config:olmicro.common_config().clone(), qwen35:None, qwen38:None, olmicro:Some(olmicro), inkling:None, source, executor, layers:Vec::new(), output_norm:Vec::new(), output_tensor:String::new(), rope_inverse:Vec::new(), owner:Arc::new(()) });
         }
         if architecture == "qwen4exp" {
             let qwen38 = Qwen38::prepare(Arc::clone(&source), context, Arc::clone(&executor))?;
@@ -576,6 +604,8 @@ impl Model {
                 config: qwen38.common_config().clone(),
                 qwen38: Some(qwen38),
                 qwen35: None,
+                olmicro: None,
+                inkling: None,
                 source,
                 executor,
                 layers: Vec::new(),
@@ -589,7 +619,7 @@ impl Model {
         ensure!(!minicpm || cfg!(feature = "experimental-minicpm5"), "MiniCPM5 requires an experimental-minicpm5 build; real-model validation is pending");
         ensure!(
             minicpm || matches!(architecture.as_str(), "qwen3" | "qwen3moe"),
-            "independent Forge model does not support architecture {architecture:?}; supported: qwen3, qwen3moe, qwen35, qwen4exp"
+            "independent Forge model does not support architecture {architecture:?}; supported: qwen3, qwen3moe, qwen35, qwen4exp, olmicro"
         );
         reject_unsupported_features(&source, &architecture)?;
         let key = |suffix: &str| format!("{architecture}.{suffix}");
@@ -883,6 +913,8 @@ impl Model {
             executor,
             qwen38: None,
             qwen35: None,
+            olmicro: None,
+            inkling: None,
             config,
             layers,
             output_norm,
@@ -895,11 +927,20 @@ impl Model {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    pub(crate) fn qwen35_model(&self) -> Option<&Qwen35> {
+        self.qwen35.as_ref()
+    }
     pub fn executor_name(&self) -> &'static str {
         self.executor.name()
     }
+    pub fn inkling_config(&self) -> Option<&crate::inkling::Architecture> {
+        self.inkling.as_ref().map(Inkling::architecture)
+    }
     pub fn qwen38_config(&self) -> Option<&crate::qwen38::Architecture> {
         self.qwen38.as_ref().map(Qwen38::architecture)
+    }
+    pub fn olmicro_config(&self) -> Option<&crate::olmicro::Architecture> {
+        self.olmicro.as_ref().map(Olmicro::architecture)
     }
     pub fn context(&self) -> usize {
         self.config.context_length
@@ -919,6 +960,8 @@ impl Model {
             scratch: Scratch::new(&self.config),
             qwen38: self.qwen38.as_ref().map(Qwen38::new_state),
             qwen35: self.qwen35.as_ref().map(Qwen35::new_state),
+            olmicro: self.olmicro.as_ref().map(Olmicro::new_state),
+            inkling: self.inkling.as_ref().map(Inkling::new_state),
         }
     }
 
@@ -960,6 +1003,14 @@ impl Model {
     /// restores the initialized KV prefix and position to their pre-call values.
     pub fn step_into(&self, sequence: &mut Sequence, token: u32, out: &mut Step) -> Result<()> {
         self.validate_tokens(sequence, &[token])?;
+        if let Some(model) = &self.olmicro {
+            let state = sequence.olmicro.as_mut().context("missing Olmicro state")?;
+            model.step(state, token, true, out)?; sequence.position = state.position(); return Ok(());
+        }
+        if let Some(model) = &self.inkling {
+            let state = sequence.inkling.as_mut().context("missing Inkling state")?;
+            model.step(state, token, true, true, out)?; sequence.position = state.position(); return Ok(());
+        }
         if let Some(model) = &self.qwen35 {
             let state = sequence.qwen35.as_mut().context("missing Qwen3.5 state")?;
             model.step(state, token, true, out)?; sequence.position = state.position(); return Ok(());
@@ -1054,6 +1105,14 @@ impl Model {
         out: &mut Step,
     ) -> Result<()> {
         self.validate_tokens(sequence, tokens)?;
+        if let Some(model) = &self.olmicro {
+            let state = sequence.olmicro.as_mut().context("missing Olmicro state")?;
+            model.prefill(state, tokens, out)?; sequence.position = state.position(); return Ok(());
+        }
+        if let Some(model) = &self.inkling {
+            let state = sequence.inkling.as_mut().context("missing Inkling state")?;
+            model.prefill(state, tokens, out)?; sequence.position = state.position(); return Ok(());
+        }
         if let Some(model) = &self.qwen35 {
             let state = sequence.qwen35.as_mut().context("missing Qwen3.5 state")?;
             model.prefill(state, tokens, out)?; sequence.position = state.position(); return Ok(());

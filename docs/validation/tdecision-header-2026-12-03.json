@@ -1,0 +1,115 @@
+{
+  "verified_utc_date": "2026-12-03",
+  "runtime_base_commit": "cc1005f3c9bce71064bddb59ed3851664ea4350e",
+  "host": {
+    "os": "Linux",
+    "architecture": "x86_64",
+    "rust": "1.100.0"
+  },
+  "source": {
+    "repo": "t-tech/T-Decision-1-2B-GGUF",
+    "revision": "32a5279d05b1c43f386f70775e4535496464712a",
+    "filename": "T-Decision-1-2B-Q4_K_M.gguf",
+    "file_bytes": 2171213696,
+    "published_full_file_sha256": "9aa0668a77fc5fb3e047eac7276022806b6ccc060324a1575ec1ac370741ffe4",
+    "header_bytes": 10959488,
+    "header_sha256": "6f8a6782fba67187610a3571ed4403e443638754e281130c669c0313a27ea1b3",
+    "chat_template_sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+    "label_profile": {
+      "url": "https://huggingface.co/t-tech/T-Decision-1-2B-GGUF/resolve/32a5279d05b1c43f386f70775e4535496464712a/tokenizer/new256-profile.json",
+      "fixture": "tdecision-new256-profile.json",
+      "bytes": 5366,
+      "sha256": "c0f788fb9327aada779565ea19b9c96e4ddad2446c928aa0983bcad8f725dc1b"
+    },
+    "licence": "Apache-2.0",
+    "scope": "The exact aligned GGUF header and published label profile were read. The tensor payload was not fetched; the publisher's full-file hash was recorded, not verified."
+  },
+  "download": {
+    "method": "HTTP Range bytes=0-16777215; demand HTTP 206 and exact Content-Range; stream GGUF metadata/tensor descriptors and close at aligned header boundary",
+    "maximum_requested_bytes": 16777216,
+    "header_bytes_read": 10959488,
+    "tensor_payload_bytes_read": 0,
+    "full_file_downloaded": false,
+    "published_full_file_sha256_verified": false
+  },
+  "native_result": {
+    "architecture": {
+      "causal_attention": false,
+      "full_attention_interval": 4,
+      "mtp_layers": 0,
+      "recurrent_convolution": 4,
+      "recurrent_inner_width": 2048,
+      "recurrent_key_heads": 16,
+      "recurrent_key_width": 128,
+      "recurrent_value_heads": 16,
+      "recurrent_value_width": 128,
+      "text_only": true
+    },
+    "cases": [
+      {
+        "case": "english_two_routes",
+        "fits_example_2048_limit": true,
+        "label_extensions_checked": 256,
+        "prompt_tokens": 85
+      },
+      {
+        "case": "unicode_tool_state",
+        "fits_example_2048_limit": true,
+        "label_extensions_checked": 256,
+        "prompt_tokens": 125
+      },
+      {
+        "case": "all_256_options",
+        "fits_example_2048_limit": true,
+        "label_extensions_checked": 256,
+        "prompt_tokens": 2004
+      }
+    ],
+    "context_used_for_shape_preparation": 2048,
+    "decision_workspace_bytes_at_2048": 25174016,
+    "exact_prompt_label_extension_checks": 768,
+    "header_validation": "passed",
+    "label_profile_labels": 256,
+    "scope": "Header geometry/quantization/tokenizer/template and workspace arithmetic only; no weight inference, state allocation, full-file integrity or performance validation.",
+    "standalone_label_encode_decode_checks": 256,
+    "tensor_count": 285,
+    "vocab_size": 248320
+  },
+  "header_geometry": {
+    "architecture": "qwen35",
+    "blocks": 24,
+    "hidden_width": 2048,
+    "head_count": 8,
+    "kv_head_count": 2,
+    "head_width": 256,
+    "full_attention_layers": 6,
+    "recurrent_layers": 18,
+    "declared_context": 262144,
+    "tensor_quant_types": {
+      "BF16": 1,
+      "F32": 133,
+      "Q4_K": 127,
+      "Q6_K": 24
+    }
+  },
+  "helper_regression": {
+    "method": "Replayed both cached pinned headers through the shared bounded reader, with a tensor-payload sentinel after each header",
+    "dr_tulu2_default_header_bytes": 10966208,
+    "tdecision_header_bytes": 10959488,
+    "payload_bytes_read": 0,
+    "result": "passed"
+  },
+  "tests": {
+    "command": "NEXTORA_TDECISION_HEADER_MANIFEST=\"$PWD/artifacts/tdecision-header/manifest.json\" NEXTORA_TDECISION_HEADER_REPORT=\"$PWD/artifacts/tdecision-header/native-report.json\" cargo test --locked -p nextora-engine --lib tdecision_header_tests -- --include-ignored --nocapture",
+    "passed": 2,
+    "failed": 0,
+    "test_execution_seconds": 1.91
+  },
+  "limits": [
+    "No pretrained tensor values were fetched or executed. Header acceptance is not pretrained numerical or accuracy validation.",
+    "The decision workspace arithmetic is extra transient storage, not total RAM required to load or run the model.",
+    "No Windows, WSL2, ROCm, Vulkan or RX 9070 XT execution or performance was measured in this check.",
+    "The training context in metadata is not an established practical context limit. The test prepared geometry at 2048 tokens.",
+    "The all-256-options token count uses deliberately short placeholder route descriptions; real requests remain subject to configured input limits."
+  ]
+}

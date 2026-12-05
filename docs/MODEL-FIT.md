@@ -27,7 +27,7 @@ For Linux, use `./target/release/nextora model-fit ...`. If a model has multiple
 | Unchanged tensors | Already-quantized weights, norms, embeddings, positional data and other excluded tensors remain at their original byte footprint in every estimate | That those choices minimise quality loss |
 | Nominal GPU budget | User-specified nominal capacity or eligible Vulkan heap, less an explicit headroom percentage | Free VRAM, model fit or successful GPU execution |
 | Host memory planner | Capacity estimates under the existing Qwen host-state planner at requested context/slots | Real usage or paging under load |
-| Architecture | GGUF metadata checked against the native Qwen text architecture set | Inkling support, tensor semantics, tokenizer compatibility or complete model validation |
+| Architecture | GGUF metadata checked against the native Qwen text architecture set | tensor semantics, tokenizer compatibility or complete model validation |
 
 The layout size estimates are **not** calibrated quality/performance predictions. Because the engine does not yet provide an offline encoder with an importance-matrix path, the planner does not automatically convert the file, select an optimal precision layout, or suggest purchasing hardware. A file target is distinct from the memory required to run the model.
 
@@ -42,7 +42,7 @@ The layout size estimates are **not** calibrated quality/performance predictions
 
 ## Other model architectures
 
-Nextora currently implements `qwen3`, `qwen3moe`, `qwen35` and `qwen4exp` text paths. **Inkling 2 Mini's looped architecture is not supported**, even if its GGUF metadata is readable. Repeated layer execution requires independent loop scheduling, attention/recurrent-state correctness, expert-caching validation and CPU/Vulkan parity. Do not relabel an Inkling GGUF to bypass model compatibility checks.
+Nextora implements `qwen3`, `qwen3moe`, `qwen35` and `qwen4exp` text paths. An `experimental-inkling2` build also implements native `inkling2_loop` text CPU execution, including learned loop messages, pass-specific state and all selected experts. Its independent fixtures and pinned real-header validation do not establish pretrained quality, GPU execution or 16 GB VRAM fit. See [Inkling implementation and limits](INKLING-ARCHITECTURE.md). Do not relabel a GGUF to bypass compatibility checks.
 
 ## Next implementation work
 

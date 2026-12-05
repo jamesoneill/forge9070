@@ -85,6 +85,42 @@ fn managed_cpu_two_models_keep_owner_slots_and_reservations_until_state_drops() 
 }
 
 #[test]
+fn managed_cpu_qwen35_specialist_matches_standalone_and_releases_recurrent_reserve() {
+    let path = fixture("tiny-qwen35.gguf");
+    let args = options(Backend::Cpu, 2);
+    let resources = ManagedResources::new(2 * 1024 * MIB, 0).unwrap();
+    let plan = resources.preflight(&path, 64, &args).unwrap();
+    assert_eq!(plan.backend, Backend::Cpu);
+    assert_eq!(plan.device_reserve_bytes, 0);
+    let model = resources.load(plan, |_| {}).unwrap();
+    let standalone = RuntimeModel::load(&path, 64, &options(Backend::Cpu, 1)).unwrap();
+    let mut sequence = model.new_sequence().unwrap();
+    let mut expected = standalone.new_sequence().unwrap();
+    assert_eq!(model.prefill(&mut sequence, &[3, 8, 19, 77]).unwrap().logits,
+        standalone.prefill(&mut expected, &[3, 8, 19, 77]).unwrap().logits);
+    assert!(resources.report()["shared_device"].is_null());
+    drop(model);
+    assert_eq!(number(resources.report(), "resident_models"), 1);
+    drop(sequence);
+    assert_eq!(number(resources.report(), "host_reserved_bytes"), 0);
+    // A configured native Vulkan choice cannot silently use CPU.
+    assert!(resources.preflight(&path, 64, &options(Backend::Vulkan, 1)).is_err());
+}
+
+#[test]
+fn managed_decision_model_does_not_allocate_an_idle_generation_slot() {
+    let path = fixture("tiny-tdecision.gguf");
+    let args = options(Backend::Cpu, 1);
+    let resources = ManagedResources::new(2 * 1024 * MIB, 0).unwrap();
+    let model = resources.load(resources.preflight(&path, 32, &args).unwrap(), |_| {}).unwrap();
+    assert!(model.is_decision_model());
+    assert!(model.new_sequence().is_err());
+    let expected = model.decision_logits(&[3, 8, 19, 77], || false).unwrap();
+    assert!(model.new_sequence().is_err());
+    assert_eq!(expected, model.decision_logits(&[3, 8, 19, 77], || false).unwrap());
+}
+
+#[test]
 fn managed_plans_reject_foreign_owner_and_failed_load_releases_reservation() {
     let path = fixture("tiny-qwen3.gguf");
     let resources = ManagedResources::new(1024 * MIB, 0).unwrap();

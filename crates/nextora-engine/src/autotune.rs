@@ -211,9 +211,9 @@ fn make_candidates(
             backends.push("vulkan".into());
         }
     }
-    if architecture == "qwen35" {
-        backends.retain(|backend| matches!(backend.as_str(), "cpu" | "hybrid"));
-    }
+    let supported = crate::architecture_backends(architecture);
+    ensure!(!supported.is_empty(), "native setup has no enabled backend for {architecture}");
+    backends.retain(|backend| supported.contains(&backend.as_str()));
     let mut seen = BTreeSet::new();
     backends.retain(|backend| seen.insert(backend.clone()));
     let mut candidates = Vec::new();
@@ -719,12 +719,12 @@ fn prepare_study(request: &WorkerRequest, goal: &SetupGoal, progress_path: &Path
         .context("model architecture missing")?
         .to_owned();
     ensure!(
-        matches!(
-            architecture.as_str(),
-            "qwen3" | "qwen3moe" | "qwen4exp" | "qwen35"
-        ),
+        crate::supports_architecture(&architecture),
         "native engine does not support architecture {architecture}"
     );
+    ensure!(!source.meta.get("qwen35.attention.causal")
+        .is_some_and(|value| value.as_bool() == Some(false) || value.as_u64() == Some(0)),
+        "decision checkpoints use router classification; generation setup requires a causal model");
     let declared = source
         .meta
         .get(&format!("{architecture}.context_length"))
@@ -998,6 +998,23 @@ mod tests {
                 .all(|case| matches!(case.backend.as_str(), "cpu" | "hybrid"))
         );
         assert!(cases.iter().any(|case| case.backend == "hybrid"));
+    }
+    #[test]
+    fn setup_uses_declared_cpu_only_backend_for_new_families() {
+        let mut req = request();
+        req.settings["backend"] = json!("vulkan");
+        let gpu = json!({"adapters":[{"index":0,"compatible":true,"software":false,"allocation_budget_bytes":16*1024u64*1024*1024}]});
+        for architecture in ["olmicro", "inkling2_loop"] {
+            let cases = make_candidates(&req, 8, &gpu, 1000, architecture);
+            if crate::supports_architecture(architecture) {
+                let cases = cases.unwrap();
+                assert!(!cases.is_empty());
+                assert!(cases.iter().all(|case| case.backend == "cpu"
+                    && case.settings["device"].is_null() && case.settings["vram_mib"] == 0));
+            } else {
+                assert!(cases.is_err());
+            }
+        }
     }
     #[test]
     fn candidate_generation_preserves_context_caps_and_explicit_gpu() {

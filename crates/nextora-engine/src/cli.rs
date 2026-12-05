@@ -40,6 +40,8 @@ pub enum EngineCommand {
     Speculate(crate::speculative::SpeculativeArgs),
     /// Experimental native learned Qwen3 DSpark drafter with exact greedy target verification.
     DsparkGenerate(crate::dspark::DsparkArgs),
+    /// Experimental trained Qwen35 NextN/MTP head with exact greedy target verification.
+    MtpGenerate(crate::mtp::MtpArgs),
     /// Read-only hardware advisor using discovery and existing successful native benchmark reports.
     Insight {
         /// JSON report from 'nextora bench --json-out' (repeat for several workloads).
@@ -199,6 +201,13 @@ fn dispatch(command: EngineCommand) -> Result<()> {
                 "DSpark verification differs from ordinary greedy generation");
             Ok(())
         },
+        EngineCommand::MtpGenerate(args) => {
+            let report = crate::mtp::run(args)?;
+            print_json(&report)?;
+            ensure!(report["baseline"]["greedy_tokens_equal"].as_bool() != Some(false),
+                "MTP verification differs from ordinary greedy generation");
+            Ok(())
+        },
         EngineCommand::Quantize(args) => print_json(&crate::offline_quant::quantize(&args)?),
         EngineCommand::Quality(args) => {
             if let Some(out) = &args.json_out {
@@ -322,6 +331,7 @@ fn dispatch(command: EngineCommand) -> Result<()> {
                 "engine": crate::ENGINE_ID, "config": m.config(),
                 "model": model, "weight_file_bytes": g.mapped_bytes(), "shards": g.shard_paths(),
                 "qwen38": m.qwen38_config(),
+                "olmicro": m.olmicro_config(),
                 "load_seconds": started.elapsed().as_secs_f64(),
                 "kv_precision": "F32", "compute_submitted": false,
                 "gpu_execution_tested": false, "validation": "checkpoint_metadata_tensor_geometry_and_supported_quantization", "fallback": "none"

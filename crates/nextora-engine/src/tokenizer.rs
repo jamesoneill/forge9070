@@ -24,11 +24,16 @@ use tokenizers::{AddedToken, PreTokenizerWrapper, SplitDelimiterBehavior};
 // is split individually. Replacing it with the GPT-2 default changes token IDs.
 // Qwen3.5/Qwen3.8 dense use NFC and keep combining marks with letters.
 // https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/tokenizer.json
+// llama.cpp 1715275: Inkling2 uses GPT-4o boundaries and direct vocabulary lookup.
+const INKLING2_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 // MiniCPM5 applies number chunks first, then this second split. Combining
 // them into one regex changes whitespace adjacent to numbers.
 const MINICPM5_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// Ai2's released base tokenizer uses cl100k-style 1–3 digit chunks, without
+// Unicode normalization. Preserve its inverted/removed Split semantics too.
+const OLMICRO_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     bpe: tokenizers::Tokenizer,
@@ -171,8 +176,8 @@ impl Tokenizer {
             .and_then(Value::as_str)
             .context("tokenizer.ggml.pre must explicitly identify the pre-tokenizer")?;
         ensure!(
-            matches!(pre, "qwen2" | "qwen35" | "minicpm5" | "gpt2" | "default"),
-            "unsupported pre-tokenizer {pre:?}; supported: qwen2, qwen35, minicpm5, gpt2, default"
+            matches!(pre, "qwen2" | "qwen35" | "minicpm5" | "olmicro" | "inkling2" | "gpt2" | "default"),
+            "unsupported pre-tokenizer {pre:?}; supported: qwen2, qwen35, minicpm5, olmicro, inkling2, gpt2, default"
         );
 
         for name in [
@@ -271,11 +276,11 @@ impl Tokenizer {
 
         let model = BPE::builder()
             .vocab_and_merges(vocabulary, merges)
-            .ignore_merges(pre == "minicpm5")
+            .ignore_merges(matches!(pre, "minicpm5" | "inkling2"))
             .build()
             .map_err(|error| anyhow!("cannot construct GGUF BPE tokenizer: {error}"))?;
         let mut bpe = tokenizers::Tokenizer::new(model);
-        if matches!(pre, "qwen2" | "qwen35" | "minicpm5") {
+        if matches!(pre, "qwen2" | "qwen35" | "minicpm5" | "olmicro" | "inkling2") {
             if pre == "qwen35" {
                 bpe.with_normalizer(Some(tokenizers::normalizers::unicode::NFC))
                     .map_err(|error| anyhow!("cannot construct Qwen3.5 NFC normalizer: {error}"))?;
@@ -284,10 +289,12 @@ impl Tokenizer {
                 SplitPattern::Regex(match pre {
                     "qwen35" => QWEN35_SPLIT,
                     "minicpm5" => MINICPM5_SPLIT,
+                    "olmicro" => OLMICRO_SPLIT,
+                    "inkling2" => INKLING2_SPLIT,
                     _ => QWEN2_SPLIT,
                 }.to_owned()),
-                SplitDelimiterBehavior::Isolated,
-                false,
+                if pre == "olmicro" { SplitDelimiterBehavior::Removed } else { SplitDelimiterBehavior::Isolated },
+                pre == "olmicro",
             )
             .map_err(|error| anyhow!("cannot construct Qwen pre-tokenizer: {error}"))?;
             let mut stages = Vec::new();
@@ -351,6 +358,7 @@ impl Tokenizer {
             }
         }
         for name in ["<|endoftext|>", "<|im_end|>"] {
+            if pre == "olmicro" && name != "<|endoftext|>" { continue; }
             if let Some(id) = bpe.token_to_id(name) {
                 ensure!(
                     matches!(kinds[id as usize], 3 | 4),
@@ -364,7 +372,16 @@ impl Tokenizer {
             Some(Value::String(template)) => !template.is_empty(),
             Some(_) => bail!("tokenizer.chat_template must be a string when present"),
         };
-        let (decode_bytes, decode_offsets) = decoding_table(&spellings)?;
+        // Ai2 pads the model's output head above the actual tokenizer vocabulary.
+        // HF decoding omits these absent IDs; retain that behavior instead of
+        // returning synthetic padding spellings as generated text.
+        let (decode_bytes, decode_offsets) = if pre == "olmicro" {
+            let decode_spellings: Vec<String> = spellings.iter().zip(&kinds)
+                .map(|(token,kind)| if *kind == 5 { String::new() } else { token.clone() }).collect();
+            decoding_table(&decode_spellings)?
+        } else {
+            decoding_table(&spellings)?
+        };
         Ok(Self {
             bpe,
             vocabulary_size: spellings.len(),
@@ -393,8 +410,14 @@ impl Tokenizer {
             ids.iter().all(|id| (*id as usize) < self.vocabulary_size),
             "decode token ID is outside the vocabulary"
         );
-        self.bpe
-            .decode(ids, false)
+        let meaningful;
+        let ids = if self.pre_tokenizer == "olmicro" {
+            meaningful = ids.iter().copied().filter(|id| {
+                self.decode_offsets[*id as usize] != self.decode_offsets[*id as usize + 1]
+            }).collect::<Vec<_>>();
+            meaningful.as_slice()
+        } else { ids };
+        self.bpe.decode(ids, false)
             .map_err(|error| anyhow!("token decoding failed: {error}"))
     }
 
@@ -954,6 +977,32 @@ mod minicpm5_tokenizer_tests {
             let mut decoder = t.stream_decoder();
             let streamed: String = ids.into_iter().filter_map(|id| decoder(id).unwrap()).collect();
             assert_eq!(streamed, text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod inkling2_tokenizer_tests {
+    use super::*;
+    #[test]
+    fn inkling2_gpt4o_boundaries_ignore_merges_and_preserve_unicode() {
+        let mut g=Gguf::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling2-loop.gguf")).unwrap();
+        let extra=["hello","Hello","HELLO","I'm","123","456"," 123","cafe\u{301}","café","١٢٣","٤"," 日本語","!!/\n"];
+        let first=g.meta["tokenizer.ggml.tokens"].as_array().unwrap().len() as u32;
+        let Value::Array(tokens)=g.meta.get_mut("tokenizer.ggml.tokens").unwrap() else{panic!()};
+        for piece in extra {tokens.push(Value::String(piece.bytes().map(byte_symbol).collect()));}
+        let Value::Array(kinds)=g.meta.get_mut("tokenizer.ggml.token_type").unwrap() else{panic!()};
+        kinds.extend(std::iter::repeat_n(Value::U32(1),extra.len()));
+        let t=Tokenizer::from_gguf(&g).unwrap();
+        for i in [0,1,2,3,7,8,9,10,11,12]{assert_eq!(t.encode(extra[i]).unwrap(),vec![first+i as u32],"whole piece {}",extra[i]);}
+        assert_eq!(t.encode("1234567").unwrap(),vec![first+4,first+5,b'7' as u32]);
+        assert_eq!(t.encode(" 123").unwrap(),vec![b' ' as u32,first+4]);
+        assert_eq!(t.encode("١٢٣٤").unwrap(),vec![first+9,first+10]);
+        assert_ne!(t.encode("cafe\u{301}").unwrap(),t.encode("café").unwrap());
+        assert_eq!(t.encode("<|im_end|>").unwrap(),vec![258]);
+        for text in ["Hello HELLO I'm 1234567!!/\n", "cafe\u{301} café 日本語 😀\n<|im_end|>"]{
+            let tokens=t.encode(text).unwrap();assert_eq!(t.decode(&tokens).unwrap(),text);
+            let mut decoder=t.stream_decoder();let decoded:String=tokens.into_iter().filter_map(|id|decoder(id).unwrap()).collect();assert_eq!(decoded,text);
         }
     }
 }

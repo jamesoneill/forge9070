@@ -9,10 +9,12 @@ license = "MIT"
 publish = false
 
 [features]
+experimental-inkling2 = []
 experimental-minicpm5 = []
 experimental-sparse-attention = []
 experimental-speculative = []
 experimental-dspark = ["experimental-speculative"]
+experimental-mtp = []
 
 [dependencies]
 sha2 = "0.10"

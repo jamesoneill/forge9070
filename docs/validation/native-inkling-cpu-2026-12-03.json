@@ -1,0 +1,440 @@
+{
+  "schema_version": 2,
+  "validation_date": "2026-12-03",
+  "implementation": "native Rust CPU Inkling2Loop text baseline",
+  "feature": "experimental-inkling2",
+  "platform": "Linux x86_64",
+  "rust_version": "1.100.0",
+  "primary_sources": {
+    "llama_cpp_commit": "1715275",
+    "official_model_revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "transformers_source_sha256": "6c2ea1859c77b8f255facaaa1ede45dc9d77ab4573a0fcc89c96f8b033eaddb5"
+  },
+  "pretrained_full_weights_downloaded": false,
+  "pretrained_full_model_executed": false,
+  "pretrained_logit_parity_verified": false,
+  "physical_rx9070xt_tested": false,
+  "windows_wsl2_execution_tested": false,
+  "gpu_nvfp4_supported": false,
+  "raw_safetensors_nvfp4_import_supported": false,
+  "vision_supported": false,
+  "performance_claim": null,
+  "limitations": [
+    "CPU-only experimental baseline",
+    "fused expert cache populates on demand; startup warmup reports skipped",
+    "no full pretrained-model quality or speed claim",
+    "model file size does not establish16GB GPU fit"
+  ],
+  "historical_original_fixture_run": {
+    "scope": "Results recorded before the NVFP4 fixture reduction; these counts and CLI token IDs describe the original eight-layer fixture.",
+    "nvfp4_fixture_bytes": 948064,
+    "nvfp4_fixture_sha256": "83da5575e71e611b7d6f919cedb16b756b15e63ce77fb8b8ceda068b0741a1d3",
+    "validation": {
+      "all_feature_unit_tests": {
+        "passed": 268,
+        "failed": 0,
+        "ignored": 54
+      },
+      "default_feature_inkling_tests": {
+        "passed": 6,
+        "failed": 0
+      },
+      "cpu_nvfp4_format_tests": {
+        "passed": 2,
+        "failed": 0
+      },
+      "real_pinned_header_loader_tokenizer_template": {
+        "passed": 1,
+        "failed": 0,
+        "scope": "header descriptors and tokenizer/template construction only"
+      },
+      "fixture_reproduction": "four checked-in files reproduce byte for byte",
+      "independent_scalar_oracles": {
+        "f32": {
+          "prompt_tokens": 7,
+          "logical_visits_per_token": 16,
+          "selected_experts_per_visit": 8,
+          "normalized_error_tolerance": 3e-05
+        },
+        "nvfp4": {
+          "prompt_tokens": 2,
+          "logical_visits_per_token": 16,
+          "selected_experts_per_visit": 8,
+          "normalized_error_tolerance": 0.0002,
+          "stored_expert_tensors": 16
+        },
+        "compared": [
+          "all hidden/logit outputs",
+          "each layer visit",
+          "selected expert IDs and mixture weights",
+          "F32 final KV and convolution histories"
+        ],
+        "additional_checks": [
+          "bounded local KV rings and full-history global attention",
+          "learned reset-to-prelude messages",
+          "GQA and differing local/full geometry",
+          "non-unit per-expert outer scales on all passes",
+          "prefill/reset/independent sequences",
+          "failure rollback after local-ring wrap",
+          "invalid geometry/tensors/tokens/ownership",
+          "missing-feature and unsupported-backend rejection"
+        ]
+      }
+    },
+    "cli": {
+      "schema_version": 1,
+      "platform": "Linux",
+      "scope": "synthetic native CPU CLI and independent scalar oracle",
+      "fixture_sha256": "a42a4f5c9b17c83dc75b130aee81736823291e63f5028e04b147cbe1a24b8630",
+      "pretrained_model_parity_verified": false,
+      "physical_gpu_tested": false,
+      "performance_claim": null,
+      "passed": true,
+      "cases": [
+        {
+          "requested_backend": "cpu",
+          "expert_ram_mib": 0,
+          "token_ids": [
+            98,
+            78,
+            220,
+            78,
+            220,
+            78,
+            20,
+            20
+          ],
+          "actual_backend": "cpu",
+          "expert_cache": {
+            "buffered_expert_loads": 0,
+            "capacity_bytes": 0,
+            "direct_expert_loads": 0,
+            "direct_fallbacks": 0,
+            "evictions": 0,
+            "hits": 0,
+            "io_scratch_max_bytes": 1048576,
+            "mapped_bypasses": 3584,
+            "misses": 3584,
+            "payload_bytes_read": 0,
+            "pinned_bytes": 0,
+            "prefill_hits": 0,
+            "prefill_misses": 1792,
+            "read_errors": 0,
+            "resident_bytes": 0,
+            "resident_entries": 0
+          },
+          "state_reserve_bytes": 67165760,
+          "passed": true
+        },
+        {
+          "requested_backend": "cpu",
+          "expert_ram_mib": 1,
+          "token_ids": [
+            98,
+            78,
+            220,
+            78,
+            220,
+            78,
+            20,
+            20
+          ],
+          "actual_backend": "cpu",
+          "expert_cache": {
+            "buffered_expert_loads": 0,
+            "capacity_bytes": 46080,
+            "direct_expert_loads": 158,
+            "direct_fallbacks": 0,
+            "evictions": 0,
+            "hits": 1634,
+            "io_scratch_max_bytes": 1048576,
+            "mapped_bypasses": 1792,
+            "misses": 1950,
+            "payload_bytes_read": 45504,
+            "pinned_bytes": 0,
+            "prefill_hits": 0,
+            "prefill_misses": 1792,
+            "read_errors": 0,
+            "resident_bytes": 45504,
+            "resident_entries": 158
+          },
+          "state_reserve_bytes": 67165760,
+          "passed": true
+        },
+        {
+          "requested_backend": "auto",
+          "expert_ram_mib": 1,
+          "token_ids": [
+            98,
+            78,
+            220,
+            78,
+            220,
+            78,
+            20,
+            20
+          ],
+          "actual_backend": "cpu",
+          "expert_cache": {
+            "buffered_expert_loads": 0,
+            "capacity_bytes": 46080,
+            "direct_expert_loads": 158,
+            "direct_fallbacks": 0,
+            "evictions": 0,
+            "hits": 1634,
+            "io_scratch_max_bytes": 1048576,
+            "mapped_bypasses": 1792,
+            "misses": 1950,
+            "payload_bytes_read": 45504,
+            "pinned_bytes": 0,
+            "prefill_hits": 0,
+            "prefill_misses": 1792,
+            "read_errors": 0,
+            "resident_bytes": 45504,
+            "resident_entries": 158
+          },
+          "state_reserve_bytes": 67165760,
+          "passed": true
+        },
+        {
+          "model": "own_nvfp4_fixture",
+          "requested_backend": "cpu",
+          "token_ids": [
+            7
+          ],
+          "actual_backend": "cpu",
+          "independent_decoded_weight_oracle": true,
+          "passed": true
+        },
+        {
+          "requested_backend": "vulkan",
+          "rejected_before_gpu_execution": true,
+          "passed": true
+        },
+        {
+          "requested_backend": "hybrid",
+          "rejected_before_gpu_execution": true,
+          "passed": true
+        }
+      ]
+    }
+  },
+  "fixture_revision": {
+    "date": "2026-12-03",
+    "reason": "Reduce checked-in binary transport size while retaining prelude, repeated mixed-attention core, coda, top-eight expert execution and independent outer scales.",
+    "nvfp4_fixture_bytes": 547136,
+    "nvfp4_fixture_sha256": "d55c09753cd48fd276eaa6d51ad62cc63d9ebbe54ba13d17501c3ba060c5d7c0",
+    "nvfp4_reference_bytes": 142732,
+    "nvfp4_reference_sha256": "22ea7ad58dba415781985ba6d22727203d2c945551fdd494707bfad0c5b20d2c",
+    "geometry": {
+      "physical_layers": 4,
+      "core_start": 1,
+      "core_end": 3,
+      "loop_passes": 3,
+      "residual_block_size": 1,
+      "logical_visits": 8,
+      "experts": 10,
+      "selected_experts": 8
+    },
+    "embedding_width": 64,
+    "expert_feed_forward_width": 64,
+    "f32_fixture_and_reference_unchanged": true,
+    "byte_vocabulary_unchanged": true,
+    "old_output_visit_and_route_tolerances_unchanged": true,
+    "new_internal_state_tolerance": 0.00025,
+    "maximum_measured_internal_state_normalized_error": 0.000200126,
+    "state_tolerance_basis": "Measured native F32 versus independent Python-float accumulation at 64-wide projections; only the newly added internal-state comparison uses the larger tolerance."
+  },
+  "validation": {
+    "scope": "Fresh focused validation of the compact NVFP4 fixture and unchanged F32 fixture; no complete suite rerun for this fixture-only revision.",
+    "focused_all_feature_inkling_tests": {
+      "command": "cargo test --locked -p nextora-engine --all-features --lib inkling",
+      "passed": 13,
+      "failed": 0,
+      "ignored": 1,
+      "ignored_scope": "Opt-in real pinned GGUF header test."
+    },
+    "fixture_reproduction": {
+      "command": "python3 scripts/make_inkling_fixture.py --check",
+      "files": 4,
+      "passed": true
+    },
+    "independent_scalar_oracles": {
+      "f32": {
+        "prompt_tokens": 7,
+        "logical_visits_per_token": 16,
+        "selected_experts_per_visit": 8,
+        "normalized_error_tolerance": 3e-05
+      },
+      "nvfp4": {
+        "prompt_tokens": 2,
+        "logical_visits_per_token": 8,
+        "selected_experts_per_visit": 8,
+        "normalized_error_tolerance": 0.0002,
+        "stored_expert_tensors": 8,
+        "internal_state_normalized_error_tolerance": 0.00025
+      },
+      "compared": [
+        "all hidden/logit outputs",
+        "each layer visit",
+        "selected expert IDs and mixture weights",
+        "F32 final KV and convolution histories",
+        "NVFP4 final per-visit KV and convolution histories, including zero prefix padding"
+      ],
+      "additional_checks": [
+        "bounded local KV rings and full-history global attention",
+        "learned reset-to-prelude messages",
+        "GQA and differing local/full geometry",
+        "non-unit per-expert outer scales on all passes",
+        "prefill/reset/independent sequences",
+        "failure rollback after local-ring wrap",
+        "invalid geometry/tensors/tokens/ownership",
+        "missing-feature and unsupported-backend rejection"
+      ]
+    },
+    "complete_all_feature_suite_rerun": false,
+    "cli": {
+      "command": "python3 scripts/validate-inkling.py --binary ../nextora/target/debug/nextora --output artifacts/compact-inkling-cli.json",
+      "cases_passed": 6,
+      "failed": 0,
+      "binary_sha256": "4d92178033b47556d61913147870567e22be747a76977d51fa1cab824f535329"
+    }
+  },
+  "cli": {
+    "schema_version": 1,
+    "platform": "Linux",
+    "scope": "synthetic native CPU CLI and independent scalar oracle",
+    "fixture_sha256": "a42a4f5c9b17c83dc75b130aee81736823291e63f5028e04b147cbe1a24b8630",
+    "pretrained_model_parity_verified": false,
+    "physical_gpu_tested": false,
+    "performance_claim": null,
+    "passed": true,
+    "cases": [
+      {
+        "requested_backend": "cpu",
+        "expert_ram_mib": 0,
+        "token_ids": [
+          98,
+          78,
+          220,
+          78,
+          220,
+          78,
+          20,
+          20
+        ],
+        "actual_backend": "cpu",
+        "expert_cache": {
+          "buffered_expert_loads": 0,
+          "capacity_bytes": 0,
+          "direct_expert_loads": 0,
+          "direct_fallbacks": 0,
+          "evictions": 0,
+          "hits": 0,
+          "io_scratch_max_bytes": 1048576,
+          "mapped_bypasses": 3584,
+          "misses": 3584,
+          "payload_bytes_read": 0,
+          "pinned_bytes": 0,
+          "prefill_hits": 0,
+          "prefill_misses": 1792,
+          "read_errors": 0,
+          "resident_bytes": 0,
+          "resident_entries": 0
+        },
+        "state_reserve_bytes": 67165760,
+        "passed": true
+      },
+      {
+        "requested_backend": "cpu",
+        "expert_ram_mib": 1,
+        "token_ids": [
+          98,
+          78,
+          220,
+          78,
+          220,
+          78,
+          20,
+          20
+        ],
+        "actual_backend": "cpu",
+        "expert_cache": {
+          "buffered_expert_loads": 0,
+          "capacity_bytes": 46080,
+          "direct_expert_loads": 158,
+          "direct_fallbacks": 0,
+          "evictions": 0,
+          "hits": 1634,
+          "io_scratch_max_bytes": 1048576,
+          "mapped_bypasses": 1792,
+          "misses": 1950,
+          "payload_bytes_read": 45504,
+          "pinned_bytes": 0,
+          "prefill_hits": 0,
+          "prefill_misses": 1792,
+          "read_errors": 0,
+          "resident_bytes": 45504,
+          "resident_entries": 158
+        },
+        "state_reserve_bytes": 67165760,
+        "passed": true
+      },
+      {
+        "requested_backend": "auto",
+        "expert_ram_mib": 1,
+        "token_ids": [
+          98,
+          78,
+          220,
+          78,
+          220,
+          78,
+          20,
+          20
+        ],
+        "actual_backend": "cpu",
+        "expert_cache": {
+          "buffered_expert_loads": 0,
+          "capacity_bytes": 46080,
+          "direct_expert_loads": 158,
+          "direct_fallbacks": 0,
+          "evictions": 0,
+          "hits": 1634,
+          "io_scratch_max_bytes": 1048576,
+          "mapped_bypasses": 1792,
+          "misses": 1950,
+          "payload_bytes_read": 45504,
+          "pinned_bytes": 0,
+          "prefill_hits": 0,
+          "prefill_misses": 1792,
+          "read_errors": 0,
+          "resident_bytes": 45504,
+          "resident_entries": 158
+        },
+        "state_reserve_bytes": 67165760,
+        "passed": true
+      },
+      {
+        "model": "own_nvfp4_fixture",
+        "requested_backend": "cpu",
+        "token_ids": [
+          147
+        ],
+        "actual_backend": "cpu",
+        "independent_decoded_weight_oracle": true,
+        "passed": true
+      },
+      {
+        "requested_backend": "vulkan",
+        "rejected_before_gpu_execution": true,
+        "passed": true
+      },
+      {
+        "requested_backend": "hybrid",
+        "rejected_before_gpu_execution": true,
+        "passed": true
+      }
+    ]
+  }
+}

@@ -16,7 +16,13 @@ Start with the [Nextora launch page](../site/index.html), [rename/compatibility 
 | [Hardware support](HARDWARE-SUPPORT.md) | Capability-based Vulkan selection, automatic CPU fallback and GPU-validation limitations |
 | [Loading quality and performance](MODEL-LOADING.md) | Startup stages, accuracy invariants, warmup trade-offs and reproducible benchmarks |
 | [Model selection](QWEN3.8.md) | Exact Qwen3.8 GGUF revisions, shards, original and community variants |
-| [Inkling architecture foundation](INKLING-ARCHITECTURE.md) | Fixed-loop dependency schedule and native-inference acceptance requirements |
+| [Model router](MODEL-ROUTER.md) | Exact IDs, task aliases, bounded shared residency and safe eviction |
+| [Native decision routing](NATIVE-DECISION-ROUTING.md) | T-Decision classification, confidence fallback and automatic specialist selection |
+| [Context compaction](CONTEXT-COMPACTION.md) | Explicit history compaction and optional native summary generation |
+| [DR-Tulu2 research protocol](DR-TULU2.md) | Pinned research template, tool-call round trips and a bounded CPU profile |
+| [Native MTP](MTP.md) | Experimental trained NextN CPU/hybrid drafting and exact greedy verification |
+| [Olmicro](olmicro.md) | Native CPU base continuation, checkpoint conversion and independent numerical checks |
+| [Native Inkling text CPU](INKLING-ARCHITECTURE.md) | Trained fixed-loop execution, NVFP4 GGUF decoding, independent oracles and remaining pretrained/GPU validation |
 | [Architecture](ARCHITECTURE.md) | Request lifecycle, model storage and component boundaries |
 | [Compatibility migration](COMPATIBILITY.md) | Retired Strata commands and the unified native service on port 9070 |
 | [WSL details](WSL.md) | Historical WSL notes; see current Windows and native engine guides for supported commands |

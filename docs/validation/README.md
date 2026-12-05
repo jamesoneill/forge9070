@@ -1,5 +1,18 @@
 # Published validation evidence
 
+## Native local model integration, 3 December 2026
+
+The [combined completion record](native-local-ai-2026-12-03.json) identifies the
+tested source, commands, synthetic CPU results and remaining pretrained/hardware
+checks for native decision routing, compaction, DR-Tulu2, MTP, Olmicro and Inkling.
+The pinned public header checks are separately recorded for
+[T-Decision](tdecision-header-2026-12-03.json),
+[DR-Tulu2](dr-tulu2-protocol-2026-12-03.json) and
+[Inkling](native-inkling-cpu-2026-12-03.json). Header acceptance is format and
+tokenizer evidence; it is not inference with pretrained tensor values.
+
+## Earlier published snapshots
+
 These are reviewed publication copies of validation reports from the
 `Forge9070-0.9.1-rx9070xt-source.zip` source snapshot. They preserve what was
 recorded during development, including failures, skipped checks and unverified
@@ -7,7 +20,7 @@ capabilities. They are **historical evidence**, not results from the current
 GitHub Actions run.
 
 Start with the [current validation record](../../VALIDATION.md). The most recent
-native UI/API checks cover Forge9070 0.9.1 and `forge-engine` 0.2.1:
+UI/API checks in this historical snapshot cover Forge9070 0.9.1 and `forge-engine` 0.2.1:
 
 | Evidence | Published report |
 |---|---|

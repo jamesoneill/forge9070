@@ -109,6 +109,8 @@ jobs:
         run: |
           python scripts/validate-nextora.py --binary "$NEXTORA_BINARY" --output artifacts/release-cli.json
           python scripts/validate-native-api.py --binary "$NEXTORA_BINARY" --output artifacts/release-api.json
+          python scripts/validate-native-decision.py --binary "$NEXTORA_BINARY" --output artifacts/release-decision.json
+          python scripts/validate-context-compaction.py --binary "$NEXTORA_BINARY" --output artifacts/release-context-compaction.json
           python scripts/validate-native-ui.py --binary "$NEXTORA_BINARY" --output artifacts/release-ui.json
       - name: Package binary, usage guide, licenses and checksums
         env:
