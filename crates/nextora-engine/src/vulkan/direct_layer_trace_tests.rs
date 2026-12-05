@@ -15,7 +15,7 @@ fn outputs(op:&GraphOp,position:usize)->Vec<Slice> {
     match p[0] {
         0=>vec![one("linear",&b[3],p[12]as usize,n(1)*if p[15]&1!=0 {op.operation.groups[2]as usize}else{1},false)],
         1=>vec![one("rms_norm",&b[3],0,n(0)*n(1),false)],
-        2=>vec![one("rope",&b[3],0,n(0)*n(1),false)],
+        2|HEAD_NORM_ROPE=>vec![one("rope",&b[3],0,n(0)*n(1),false)],
         3=>{assert_eq!(p[15]&64,0,"this diagnostic traces F32 KV only");vec![one("key_row",&b[3],position*n(0),n(0),false),one("value_row",&b[4],position*n(0),n(0),false)]},
         4=>vec![Slice{name:"attention_scores",buffer:Arc::clone(&b[3]),regions:(0..n(1)).map(|head|(head*n(4),position+1)).collect(),integer:false}],
         5=>vec![one("attention",&b[3],0,n(1)*n(3),false)],
@@ -74,7 +74,7 @@ fn static_range(model:&GpuModel,s:&mut GpuSequence,start:usize,end:usize,token:u
     Ok(())
 }
 fn routing_points(position:usize,layer:usize,sparse:&SparseSequence,points:&mut Vec<Point>) {
-    for (name,values) in [("normalized_ffn_input",sparse.cpu_input.as_slice()),("selected_experts_and_weights",sparse.cpu_routes.as_slice())] {
+    for (name,values) in [("normalized_ffn_input",sparse.cpu_input.as_slice()),("selected_experts_and_weights",&sparse.route_packet[..sparse.route_packet.len()-1])] {
         points.push(Point{key:format!("token{position}/layer{layer:02}/{name}"),meta:json!({"position":position,"layer":layer,"stage":name,"kind":"f32","elements":values.len()}),raw:bytes_of_f32(values).to_vec(),integer:false});
     }
 }
@@ -96,13 +96,16 @@ fn trace(model:&GpuModel,tokens:&[u32],all_operations:bool)->Result<(Vec<Point>,
         sequence.commands.transfer_to_compute();sequence.commands.submit()?;
         let first=sparse.routes[0];
         static_range(model,&mut sequence,0,first+1,token,position,&host,detailed,&mut points)?;
-        sequence.commands.begin()?;model.copy_routing(&sequence.commands,&sequence,&sparse);sequence.commands.submit()?;
+        sequence.commands.begin()?;model.copy_routing(&sequence.commands,&sequence,&sparse,model.banks.layers());sequence.commands.submit()?;
         model.read_routing(&mut sparse)?;
         for layer in 0..sparse.routes.len() {
-            routing_points(position,layer,&sparse,&mut points);
+            let physical_layer = model.banks.layers() + layer;
+            let staged = sparse.recent_cpu_fallback[physical_layer];
+            model.read_expert_input(&mut sequence.commands,&mut sparse,staged)?;
+            routing_points(position,physical_layer,&sparse,&mut points);
             // Match a21-token production prefill's admission policy, irrespective
             // of extra diagnostic dispatch fences/projected first-token logits.
-            let graph=model.experts(&sequence,&mut sparse,layer,tokens.len()==1)?;
+            let graph=model.experts(&mut sequence,&mut sparse,physical_layer,tokens.len()==1)?;
             if detailed {
                 for (index,op) in graph.iter().enumerate() {record_one(model,&mut sparse.commands,op,token,position,index==0,&host,
                     &format!("token{position}/layer{layer:02}/expert{index:02}"),&mut points)?;}
@@ -112,7 +115,7 @@ fn trace(model:&GpuModel,tokens:&[u32],all_operations:bool)->Result<(Vec<Point>,
             let begin=sparse.routes[layer]+1;
             let end=sparse.routes.get(layer+1).map(|next|next+1).unwrap_or(sequence.forward.len());
             static_range(model,&mut sequence,begin,end,token,position,&host,detailed,&mut points)?;
-            if layer+1<sparse.routes.len(){sequence.commands.begin()?;model.copy_routing(&sequence.commands,&sequence,&sparse);sequence.commands.submit()?;model.read_routing(&mut sparse)?;}
+            if layer+1<sparse.routes.len(){sequence.commands.begin()?;model.copy_routing(&sequence.commands,&sequence,&sparse,physical_layer+1);sequence.commands.submit()?;model.read_routing(&mut sparse)?;}
         }
         if position==0||position+1==tokens.len(){
             for (index,op) in sequence.project.iter().enumerate(){record_one(model,&mut sequence.commands,op,token,position,false,&host,

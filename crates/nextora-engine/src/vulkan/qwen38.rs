@@ -2474,6 +2474,7 @@ mod tests {
         kv_placement: crate::vulkan::KvPlacement::Gpu,
         host_memory_budget_bytes: 0,
                 memory_budget_bytes: 8 * 1024 * 1024,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2593,6 +2594,7 @@ mod tests {
         kv_placement: crate::vulkan::KvPlacement::Gpu,
         host_memory_budget_bytes: 0,
                 memory_budget_bytes: 512 * 1024 * 1024,
+                ..Default::default()
             },
         )
         .unwrap();

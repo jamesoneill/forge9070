@@ -52,6 +52,7 @@ fn options(bytes: usize) -> DeviceOptions {
         kv_placement: crate::vulkan::KvPlacement::Gpu,
         host_memory_budget_bytes: 0,
         memory_budget_bytes: bytes,
+        ..Default::default()
     }
 }
 struct FileGuard(PathBuf);
@@ -378,6 +379,62 @@ fn software_vulkan_batched_routed_experts() {
 
 #[test]
 #[ignore = "requires explicit Vulkan shader execution environment"]
+fn software_vulkan_reused_prefill_misses_replace_only_idle_prompt_weights() {
+    use crate::model::{CpuMatvec, MatvecExecutor};
+    assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+    let files: Vec<_> = (0..4).map(|i| matrix_file(QuantType::F32, 256, 256, i + 613)).collect();
+    let sources: Vec<_> = files.iter().map(|file| Gguf::open(&file.0).unwrap()).collect();
+    let tensors: Vec<_> = sources.iter().map(|source| source.tensor("matrix").unwrap()).collect();
+    let newcomer = tensors[3];
+    let length = newcomer.bytes().len();
+    for staging_size in [length, 4096] {
+        let executor = GpuMatvecExecutor::new(options(32 * 1024 * 1024)).unwrap();
+        let device = executor.device();
+        let staging = device.host(staging_size).unwrap();
+        let mut commands = super::context::Commands::new(Arc::clone(&device), 1).unwrap();
+        drop(executor.prepare_batch(&tensors[..1], true).unwrap());
+        let held = executor.prepare_batch_prefill_free(&tensors[1..2]).unwrap();
+        drop(executor.prepare_batch_prefill_free(&tensors[2..3]).unwrap());
+        let prior = executor.cache_recencies();
+        let filler = device.storage((device.budget * 91 / 100 - device.reserved()) as usize).unwrap();
+        let retained = device.reserved();
+        let before = executor.stats()["uploaded_bytes"].as_u64().unwrap();
+
+        for round in 0..8 {
+            commands.begin().unwrap();
+            let batch = executor.prepare_batch_recorded(&[newcomer], false, &commands, &staging).unwrap();
+            assert!(batch.weights[0].is_some());
+            commands.submit().unwrap();
+            executor.commit_prepared(batch).unwrap();
+            let recencies = executor.cache_recencies();
+            if round == 0 {
+                assert_eq!(prior, recencies, "a one-off miss cannot displace a resident");
+            } else {
+                assert!(!recencies.contains_key(&tensors[2].cache_key()));
+                assert_eq!(recencies[&newcomer.cache_key()], 0);
+                for tensor in &tensors[..2] {
+                    assert_eq!(recencies[&tensor.cache_key()], prior[&tensor.cache_key()]);
+                }
+            }
+            assert_eq!(device.reserved(), retained);
+        }
+        let stats = executor.stats();
+        assert_eq!(stats["uploaded_bytes"].as_u64().unwrap() - before, (length * 2) as u64);
+        assert_eq!(stats["prefill_cache_replacements"], 1);
+        assert_eq!(stats["transient_prefill_tensor_uploads"], 1);
+        drop((held, filler));
+
+        let input: Vec<_> = (0..256).map(|i| (i as f32 - 100.0) / 256.0).collect();
+        let mut expected = vec![0.0; 256];
+        let mut actual = vec![0.0; 256];
+        CpuMatvec.matvec(&newcomer, &input, &mut expected).unwrap();
+        executor.matvec(&newcomer, &input, &mut actual).unwrap();
+        close(&actual, &expected, "reused prompt weight");
+    }
+}
+
+#[test]
+#[ignore = "requires explicit Vulkan shader execution environment"]
 fn software_vulkan_prefill_free_cache() {
     assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
     let files: Vec<_> = (0..3).map(|i| matrix_file(QuantType::F32, 256, 256, i+131)).collect();
@@ -496,6 +553,8 @@ fn software_vulkan_direct_prefill_reclaims_idle_weights_under_pressure() {
 
 #[path = "fast_dot_tests.rs"]
 mod fast_dot_tests;
+#[path = "head_norm_rope_tests.rs"]
+mod head_norm_rope_tests;
 #[path = "direct_expert_tests.rs"]
 mod direct_expert_tests;
 

@@ -109,6 +109,7 @@ fn backend_args(settings: &Value) -> Result<BackendArgs> {
         allow_software_vulkan: false,
         fast_math: settings["fast_math"].as_bool().unwrap_or(false),
         direct_experts: match settings.get("direct_experts") { None | Some(Value::Null) => None, Some(Value::Bool(value)) => Some(*value), _ => anyhow::bail!("direct_experts must be a boolean or null") },
+        gpu_expert_bank_layers: optional_number(settings, "gpu_expert_bank_layers")?,
         kv_placement: serde_json::from_value(
             settings
                 .get("kv_placement")
@@ -238,6 +239,7 @@ fn make_candidates(
             if matches!(backend.as_str(), "cpu" | "hybrid") {
                 settings["fast_math"] = json!(false);
                 settings.as_object_mut().unwrap().remove("direct_experts");
+                settings.as_object_mut().unwrap().remove("gpu_expert_bank_layers");
                 settings["kv_placement"] = json!("gpu");
                 settings["kv_ram_mib"] = Value::Null;
             }
@@ -263,6 +265,47 @@ fn make_candidates(
         }
     }
     Ok(candidates)
+}
+
+fn bank_comparison(candidates: &mut Vec<Candidate>, original: &Value, hardware: &Value, layers: usize) {
+    let requested = original["gpu_expert_bank_layers"].as_u64();
+    if layers == 0
+        || !matches!(original["backend"].as_str(), Some("vulkan" | "auto"))
+        || original["direct_experts"] == false
+        || requested == Some(0)
+        || (original["direct_experts"] != true && original["fast_math"] != true)
+    {
+        return;
+    }
+    let Some(index) = candidates.iter().position(|c| c.backend == "vulkan") else { return };
+    let adapter_index = &candidates[index].settings["device"];
+    let supported = hardware["adapters"].as_array().is_some_and(|adapters| adapters.iter().any(|a| {
+        a["index"] == *adapter_index && a["software"] == false
+            && a["compatible"] == true && a["direct_expert_weights_supported"] == true
+    }));
+    if !supported { return; }
+
+    let mut alternative = candidates[index].clone();
+    if requested.is_some() && alternative.settings["direct_experts"] == true {
+        // Repreparing a saved banked winner also measures a matched unbanked control.
+        alternative.settings["gpu_expert_bank_layers"] = json!(0);
+        candidates.insert(index, alternative);
+    } else {
+        if requested.is_none() {
+            // An inherited environment override cannot turn the controls into banked trials.
+            for c in candidates.iter_mut().filter(|c| matches!(c.backend.as_str(), "auto" | "vulkan")) {
+                c.settings["gpu_expert_bank_layers"] = json!(0);
+            }
+        }
+        alternative.settings["gpu_expert_bank_layers"] = json!(requested.unwrap_or(layers as u64).min(layers as u64));
+        alternative.settings["direct_experts"] = json!(true);
+        candidates.insert(index + 1, alternative);
+    }
+}
+
+fn family_key(candidate: &Candidate) -> String {
+    format!("{}:{}:{}:{}", candidate.backend, candidate.settings["kv_placement"],
+        candidate.settings["direct_experts"], candidate.settings["gpu_expert_bank_layers"])
 }
 
 struct Progress<'a> {
@@ -440,7 +483,8 @@ fn measure_candidate(
     })
 }
 
-fn study_fixed(request: &WorkerRequest, progress_path: &Path, adaptive: bool) -> Result<Value> {
+fn study_fixed(request: &WorkerRequest, progress_path: &Path, prepare_settings: Option<&Value>) -> Result<Value> {
+    let adaptive = prepare_settings.is_some();
     ensure!(
         (2..=1_048_576).contains(&request.context),
         "invalid tuning context"
@@ -497,6 +541,14 @@ fn study_fixed(request: &WorkerRequest, progress_path: &Path, adaptive: bool) ->
             .collect();
         candidates.extend(alternatives);
     }
+    if let Some(original) = prepare_settings
+        && architecture == "qwen3moe"
+        && source.meta.get("qwen3moe.expert_used_count").and_then(|v| v.as_u64()).is_some_and(|n| (1..=8).contains(&n))
+    {
+        let layers = source.meta.get("qwen3moe.block_count").and_then(|v| v.as_u64())
+            .context("missing Qwen3 MoE block count")?;
+        bank_comparison(&mut candidates, original, &hardware, usize::try_from(layers)?);
+    }
     drop(source);
     let started = Instant::now();
     let mut current: Option<(String, RuntimeModel)> = None;
@@ -521,10 +573,7 @@ fn study_fixed(request: &WorkerRequest, progress_path: &Path, adaptive: bool) ->
             last_write: Mutex::new(Instant::now()),
         };
         let candidate = &mut candidates[index];
-        let family_key = format!(
-            "{}:{}:{}",
-            candidate.backend, candidate.settings["kv_placement"], candidate.settings["direct_experts"]
-        );
+        let family_key = family_key(candidate);
         if adaptive && slow_backends.contains(&family_key) {
             candidate.error=Some("Skipped further worker counts after this backend exceeded the candidate time budget".into());
             continue;
@@ -568,8 +617,17 @@ fn study_fixed(request: &WorkerRequest, progress_path: &Path, adaptive: bool) ->
                 };
                 current = Some((key, model));
             }
+            let model = &current.as_ref().unwrap().1;
+            // The loader honors memory and context reservations and may place
+            // fewer banks than requested. Save the placement that was measured.
+            if adaptive && candidate.settings["gpu_expert_bank_layers"].as_u64().unwrap_or(0) > 0 {
+                let actual = model.report()["execution"]["memory"]["expert_banks"]["gpu_layers"]
+                    .as_u64().unwrap_or(0);
+                ensure!(actual > 0, "no GPU expert bank fits this model and context");
+                candidate.settings["gpu_expert_bank_layers"] = json!(actual);
+            }
             let report = if adaptive {
-                measure_preparation_candidate(&current.as_ref().unwrap().1, candidate, &progress)?
+                measure_preparation_candidate(model, candidate, &progress)?
             } else {
                 measure_candidate(&current.as_ref().unwrap().1, candidate, &progress)?
             };
@@ -752,6 +810,9 @@ fn prepare_study(request: &WorkerRequest, goal: &SetupGoal, progress_path: &Path
     baseline.settings["max_tokens"] =
         json!(settings_number(&request.settings, "max_tokens", 128)?.min(ceiling - 1));
     let mut adjustments = Vec::new();
+    if architecture != "qwen3moe" {
+        baseline.settings.as_object_mut().unwrap().remove("gpu_expert_bank_layers");
+    }
     if !matches!(architecture.as_str(), "qwen3" | "qwen3moe") {
         baseline.settings["fast_math"] = json!(false);
         baseline.settings.as_object_mut().unwrap().remove("direct_experts");
@@ -885,7 +946,7 @@ fn prepare_study(request: &WorkerRequest, goal: &SetupGoal, progress_path: &Path
         goal.context != "fixed" || context == request.context,
         "fixed context search cannot change the requested window"
     );
-    let mut report = study_fixed(&selected, progress_path, true)?;
+    let mut report = study_fixed(&selected, progress_path, Some(&request.settings))?;
     report["schema_version"] = json!(2);
     report["mode"] = json!("prepare");
     report["declared_context"] = json!(declared);
@@ -907,7 +968,7 @@ fn study(request: &WorkerRequest, progress_path: &Path) -> Result<Value> {
     if let Some(goal) = &request.prepare {
         prepare_study(request, goal, progress_path)
     } else {
-        study_fixed(request, progress_path, false)
+        study_fixed(request, progress_path, None)
     }
 }
 
@@ -963,6 +1024,50 @@ mod tests {
             settings: json!({"backend":"hybrid","device":0,"ctx":40960,"max_tokens":2048,"parallel":3,"vram_mib":1024,"expert_ram_mib":512,"ram_margin_mib":4096,"expert_warmup":false}),
         }
     }
+    #[test]
+    fn adaptive_gpu_bank_trial_is_matched_and_honors_explicit_settings() {
+        let gpu = json!({"adapters":[{"index":0,"compatible":true,"software":false,
+            "fast_math_available":true,"direct_expert_weights_supported":true,"allocation_budget_bytes":1073741824}]});
+        let mut req = request();
+        req.settings["backend"] = json!("vulkan");
+        req.settings["fast_math"] = json!(true);
+        req.settings["threads"] = json!(4);
+        let cases = make_candidates(&req, 8, &gpu, 2_000_000_000, "qwen3moe").unwrap();
+        for direct in [Value::Null, json!(true)] {
+            let mut settings = req.settings.clone();
+            settings["direct_experts"] = direct.clone();
+            let mut trials = cases.clone();
+            for candidate in &mut trials { candidate.settings["direct_experts"] = direct.clone(); }
+            bank_comparison(&mut trials, &settings, &gpu, 48);
+            assert_eq!(trials.len(), cases.len() + 1);
+            let control = &trials[0];
+            let trial = &trials[1];
+            assert_eq!((control.threads, trial.threads), (4, 4));
+            assert_ne!(family_key(control), family_key(trial));
+            let mut matched = trial.settings.clone();
+            matched["direct_experts"] = control.settings["direct_experts"].clone();
+            matched["gpu_expert_bank_layers"] = json!(0);
+            assert_eq!(matched, control.settings);
+            let options = backend_args(&trial.settings).unwrap().device_options().unwrap();
+            assert_eq!(options.gpu_expert_bank_layers, Some(48));
+            assert_eq!(options.direct_experts, Some(true));
+            assert!(options.fast_math);
+        }
+        for (key, value) in [
+            ("direct_experts", json!(false)), ("gpu_expert_bank_layers", json!(0)),
+            ("fast_math", json!(false)), ("backend", json!("cpu")), ("backend", json!("hybrid")),
+        ] {
+            let mut settings = req.settings.clone();
+            settings[key] = value;
+            let mut trials = cases.clone();
+            bank_comparison(&mut trials, &settings, &gpu, 48);
+            assert_eq!(trials.len(), cases.len(), "{key}");
+        }
+        let mut trials = cases.clone();
+        bank_comparison(&mut trials, &req.settings, &json!({"adapters":[]}), 48);
+        assert_eq!(trials.len(), cases.len());
+    }
+
     #[test]
     fn setup_context_search_obeys_limits_and_resolution() {
         let mut tested = Vec::new();

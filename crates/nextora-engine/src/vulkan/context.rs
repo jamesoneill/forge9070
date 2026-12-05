@@ -109,6 +109,10 @@ pub(crate) struct AllocationRequirements {
 
 #[derive(Clone, Debug)]
 pub struct DeviceOptions {
+    /// Slots whose full working set is protected when placing optional expert banks.
+    pub state_slots: usize,
+    /// Process-wide share of the expert RAM ceiling available for complete banks.
+    pub ram_expert_bank_budget_bytes: Option<u64>,
     pub device_index: Option<usize>,
     /// Explicitly enable a CPU/software Vulkan implementation for shader tests.
     /// Production discovery never accepts one by default.
@@ -117,6 +121,7 @@ pub struct DeviceOptions {
     pub fast_math: bool,
     /// None uses engine policy; Some(false) always keeps legacy packed copies.
     pub direct_experts: Option<bool>,
+    pub gpu_expert_bank_layers: Option<usize>,
     pub kv_precision: KvPrecision,
     pub kv_placement: KvPlacement,
     /// Independent cap for Vulkan allocations backed by system RAM; zero plans from available RAM.
@@ -128,10 +133,13 @@ pub struct DeviceOptions {
 impl Default for DeviceOptions {
     fn default() -> Self {
         Self {
+            state_slots: 1,
+            ram_expert_bank_budget_bytes: None,
             device_index: None,
             allow_software: false,
             fast_math: false,
             direct_experts: None,
+            gpu_expert_bank_layers: None,
             kv_precision: KvPrecision::F32,
             kv_placement: KvPlacement::Gpu,
             host_memory_budget_bytes: 0,
@@ -148,6 +156,15 @@ impl std::fmt::Display for BudgetExceeded {
     }
 }
 impl std::error::Error for BudgetExceeded {}
+
+#[derive(Debug)]
+pub(super) struct RamStorageUnavailable;
+impl std::fmt::Display for RamStorageUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no compatible system-RAM memory type for this Vulkan storage buffer")
+    }
+}
+impl std::error::Error for RamStorageUnavailable {}
 
 fn software(p: &vk::PhysicalDeviceProperties) -> bool {
     let name = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
@@ -610,7 +627,7 @@ fn create_compute_pipeline(raw: &ash::Device, array_weights: bool, fast_math: bo
     }
 }
 
-fn compile_compute_shader(
+pub(super) fn compile_compute_shader(
     raw: &ash::Device,
     layout: vk::PipelineLayout,
     binary: &[u8],
@@ -653,9 +670,12 @@ fn verified_fast_decode_driver(p: &vk::PhysicalDeviceProperties) -> bool {
         == (0x1002, 0x7550, 8_389_024, vk::make_api_version(0, 1, 4, 359))
 }
 
+pub(super) const HEAD_NORM_ROPE: u32 = 19;
+
 struct FastDecodeShaders {
     words: vk::Pipeline,
     router: Option<vk::Pipeline>,
+    head_norm_rope: Option<vk::Pipeline>,
 }
 impl FastDecodeShaders {
     fn new(raw: &ash::Device, ordinary: ComputePipeline, direct: ComputePipeline,
@@ -672,11 +692,21 @@ impl FastDecodeShaders {
         } else {
             None
         };
-        Ok(Self { words, router })
+        let head_norm_rope = if verified_driver
+            && std::env::var_os("NEXTORA_FUSED_HEAD_NORM_ROPE").is_none_or(|value| value != "0")
+        {
+            compile_compute_shader(raw, ordinary.pipeline_layout, include_bytes!("head_norm_rope.spv")).ok()
+        } else {
+            None
+        };
+        Ok(Self { words, router, head_norm_rope })
     }
     fn destroy(&self, raw: &ash::Device) {
         unsafe {
             raw.destroy_pipeline(self.words, None);
+            if let Some(pipeline) = self.head_norm_rope {
+                raw.destroy_pipeline(pipeline, None);
+            }
             if let Some(router) = self.router {
                 raw.destroy_pipeline(router, None);
             }
@@ -707,19 +737,47 @@ pub(crate) fn with_diagnostic_pipeline<T>(mode: DiagnosticPipelineMode, action: 
     action()
 }
 
-// The two kernels share the ordinary seven-buffer layout. A graph can survive
+// These kernels share the ordinary seven-buffer layout. A graph can survive
 // multiple cache sizes, so dispatch selection uses the current push constants.
 #[derive(Default)]
 struct AttentionShaders {
     scores: Option<vk::Pipeline>,
     values: Option<vk::Pipeline>,
+    grouped_scores: Option<vk::Pipeline>,
+    unrolled_values: Option<vk::Pipeline>,
+    max_groups_x: u32,
+    grouped_score_dispatches: AtomicU64,
+    unrolled_value_dispatches: AtomicU64,
     score_dispatches: AtomicU64,
     value_dispatches: AtomicU64,
 }
 
 impl AttentionShaders {
-    fn new(raw: &ash::Device, layout: vk::PipelineLayout) -> Self {
+    fn supports_shuffle(kv: KvPlacement, subgroup: &vk::PhysicalDeviceSubgroupProperties<'_>) -> bool {
+        // The value shader's 32 local invocations occupy the first 32 lanes
+        // of a wave on this driver. Gate on the subgroup size verified on it.
+        let operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::SHUFFLE;
+        kv.is_gpu()
+            && subgroup.subgroup_size == 64
+            && subgroup.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup.supported_operations.contains(operations)
+    }
+
+    fn new(
+        raw: &ash::Device, layout: vk::PipelineLayout, subgroups: bool, max_groups_x: u32,
+    ) -> Self {
+        let (grouped_scores, unrolled_values) = if subgroups {
+            (
+                compile_compute_shader(raw, layout, include_bytes!("grouped_scores.spv")).ok(),
+                compile_compute_shader(raw, layout, include_bytes!("unrolled_values.spv")).ok(),
+            )
+        } else {
+            (None, None)
+        };
         Self {
+            grouped_scores,
+            unrolled_values,
+            max_groups_x,
             scores: compile_compute_shader(raw, layout, include_bytes!("tiled_scores.spv")).ok(),
             values: compile_compute_shader(raw, layout, include_bytes!("long_attention.spv")).ok(),
             ..Self::default()
@@ -733,12 +791,32 @@ impl AttentionShaders {
         {
             return None;
         }
+        // Keep the old kernels for shorter caches and beyond the largest
+        // occupied depth validated against the original on the target driver.
+        let long_window = (2048..=40_960).contains(&tokens);
         let (pipeline, count) = match op {
             4 if groups == [tokens, heads, 1] => {
-                groups[0] = tokens.div_ceil(4);
-                (self.scores?, &self.score_dispatches)
+                let tiles = tokens.div_ceil(16);
+                if let Some(grouped) = self.grouped_scores.filter(|_| long_window && tiles <= self.max_groups_x) {
+                    groups = [tiles, kv_heads, 1];
+                    self.grouped_score_dispatches.fetch_add(1, Ordering::Relaxed);
+                    (grouped, &self.score_dispatches)
+                } else {
+                    groups[0] = tokens.div_ceil(4);
+                    if groups[0] > self.max_groups_x { return None; }
+                    (self.scores?, &self.score_dispatches)
+                }
             }
-            5 if groups == [heads, 1, 1] => (self.values?, &self.value_dispatches),
+            5 if groups == [heads, 1, 1] => {
+                if let Some(unrolled) = self.unrolled_values.filter(|_| long_window && 4 <= self.max_groups_x) {
+                    groups = [4, heads, 1];
+                    self.unrolled_value_dispatches.fetch_add(1, Ordering::Relaxed);
+                    (unrolled, &self.value_dispatches)
+                } else {
+                    if groups[0] > self.max_groups_x { return None; }
+                    (self.values?, &self.value_dispatches)
+                }
+            }
             _ => return None,
         };
         count.fetch_add(1, Ordering::Relaxed);
@@ -772,7 +850,7 @@ pub(crate) struct Device {
     pub(crate) direct_experts: bool,
     pub(crate) kv_precision: KvPrecision,
     pub(crate) kv_placement: KvPlacement,
-    pub host_budget: u64,
+    host_budget: AtomicU64,
     attention: AttentionShaders,
     host_allocated: AtomicU64,
     host_high_water: AtomicU64,
@@ -887,6 +965,7 @@ impl Device {
                     Ok((
                     raw,
                     queue_family,
+                    physical,
                     properties,
                     memory,
                     legacy.set_layout,
@@ -920,6 +999,7 @@ impl Device {
         let (
             raw,
             queue_family,
+            physical,
             properties,
             memory,
             set_layout,
@@ -945,10 +1025,16 @@ impl Device {
         #[cfg(test)]
         let verified_attention = verified_attention && DIAGNOSTIC_PIPELINE_MODE.get() == DiagnosticPipelineMode::Production;
         let attention = if verified_attention {
-            AttentionShaders::new(&raw, pipeline_layout)
+            let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut details = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+            unsafe { instance.get_physical_device_properties2(physical, &mut details) };
+            let shuffle = AttentionShaders::supports_shuffle(options.kv_placement, &subgroup);
+            AttentionShaders::new(&raw, pipeline_layout, shuffle, properties.limits.max_compute_work_group_count[0])
         } else {
             AttentionShaders::default()
         };
+        info["grouped_scores_available"] = json!(attention.grouped_scores.is_some());
+        info["unrolled_values_available"] = json!(attention.unrolled_values.is_some());
         info["tiled_scores_available"] = json!(attention.scores.is_some());
         info["long_attention_available"] = json!(attention.values.is_some());
         #[cfg(feature = "experimental-sparse-attention")]
@@ -988,14 +1074,14 @@ impl Device {
             direct_experts,
             kv_precision: options.kv_precision,
             kv_placement: options.kv_placement,
-            host_budget: if options.host_memory_budget_bytes > 0 {
+            host_budget: AtomicU64::new(if options.host_memory_budget_bytes > 0 {
                 options.host_memory_budget_bytes as u64
             } else {
                 crate::memory::available_memory()
                     .unwrap_or(budget)
                     .saturating_mul(7)
                     / 10
-            },
+            }),
             attention,
             host_allocated: AtomicU64::new(0),
             host_high_water: AtomicU64::new(0),
@@ -1016,17 +1102,38 @@ impl Device {
     pub(crate) fn sparse_flash_available(&self) -> bool {
         self.sparse_flash.is_some()
     }
+    pub(super) fn fused_head_norm_rope(&self) -> bool {
+        #[cfg(test)]
+        if self.diagnostic_pipeline_mode != DiagnosticPipelineMode::Production {
+            return false;
+        }
+        self.fast_decode
+            .as_ref()
+            .is_some_and(|s| s.head_norm_rope.is_some())
+    }
     pub fn reserved(&self) -> u64 {
         self.allocated.load(Ordering::Relaxed)
     }
     pub fn host_reserved(&self) -> u64 {
         self.host_allocated.load(Ordering::Relaxed)
     }
+    pub fn host_budget(&self) -> u64 {
+        self.host_budget.load(Ordering::Relaxed)
+    }
+    /// Called before publishing the model, after optional bank placement finishes.
+    pub fn return_bank_headroom(&self, bytes: u64) {
+        self.host_budget.fetch_sub(bytes, Ordering::Relaxed);
+    }
+    pub fn available_allocation_slots(&self) -> usize {
+        (self.properties.limits.max_memory_allocation_count as usize)
+            .saturating_sub(self.allocations.load(Ordering::Relaxed))
+    }
     pub fn stats(&self) -> Value {
         json!({"allocation_budget_bytes":self.budget,"live_allocation_bytes":self.reserved(),"high_water_allocation_bytes":self.high_water.load(Ordering::Relaxed),
+        "fused_head_norm_rope_available":self.fused_head_norm_rope(),
         "group_compute_barriers":self.group_compute_barriers,"grouped_dispatches":self.grouped_dispatches.load(Ordering::Relaxed),
         "live_allocations":self.allocations.load(Ordering::Relaxed),"uploaded_bytes":self.uploads.load(Ordering::Relaxed),"readback_bytes":self.readbacks.load(Ordering::Relaxed),
-        "host_allocation_budget_bytes":self.host_budget,"host_live_allocation_bytes":self.host_reserved(),
+        "host_allocation_budget_bytes":self.host_budget(),"host_live_allocation_bytes":self.host_reserved(),
         "host_high_water_allocation_bytes":self.host_high_water.load(Ordering::Relaxed),
         "total_live_allocation_bytes":self.reserved().saturating_add(self.host_reserved()),
         "expert_word_dispatches":self.expert_word_dispatches.load(Ordering::Relaxed),
@@ -1037,6 +1144,8 @@ impl Device {
         "kv_placement":self.kv_placement.as_str(),
         "tiled_score_dispatches":self.attention.score_dispatches.load(Ordering::Relaxed),
         "long_attention_dispatches":self.attention.value_dispatches.load(Ordering::Relaxed),
+        "grouped_score_dispatches":self.attention.grouped_score_dispatches.load(Ordering::Relaxed),
+        "unrolled_value_dispatches":self.attention.unrolled_value_dispatches.load(Ordering::Relaxed),
         "queue_submissions":self.submissions.load(Ordering::Relaxed),"compute_dispatches":self.dispatches.load(Ordering::Relaxed),
         "budget_is_owned_allocation_limit_not_free_vram":true,"software":self.info["software"],"fast_math":self.fast_math})
     }
@@ -1046,7 +1155,7 @@ impl Device {
             AllocationClass::Host => (
                 &self.host_allocated,
                 &self.host_high_water,
-                self.host_budget,
+                self.host_budget(),
             ),
         };
         let old = live
@@ -1113,8 +1222,13 @@ impl Device {
                 let local = self.memory.memory_heaps[ty.heap_index as usize]
                     .flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
                 (u32::from(host && !local), (ty.property_flags & preferred).as_raw().count_ones())
-            })
-            .with_context(|| format!("no compatible Vulkan memory type (host visible={host})"))?;
+            });
+        let Some(memory_type) = memory_type else {
+            if ram_storage {
+                return Err(RamStorageUnavailable.into());
+            }
+            bail!("no compatible Vulkan memory type (host visible={host})");
+        };
         let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
         let system_ram = !self.memory.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
             || (host && is_software);
@@ -1189,7 +1303,7 @@ impl Device {
             self.allocations.fetch_sub(1, Ordering::AcqRel);
             self.release_class(class, req.size);
             unsafe { self.raw.destroy_buffer(raw, None) };
-            bail!("Vulkan memory allocation count limit reached");
+            return Err(BudgetExceeded("Vulkan memory allocation count limit reached".into()).into());
         }
         let memory = match unsafe {
             self.raw.allocate_memory(
@@ -1316,7 +1430,8 @@ impl Drop for Device {
             let _ = self.raw.device_wait_idle();
             if let Some(shaders) = &self.fast_decode { shaders.destroy(&self.raw); }
             if let Some(direct) = self.direct_pipeline { direct.destroy(&self.raw); }
-            for pipeline in [self.attention.scores, self.attention.values, self.sparse_flash].into_iter().flatten() {
+            for pipeline in [self.attention.scores, self.attention.values,
+                self.attention.grouped_scores, self.attention.unrolled_values, self.sparse_flash].into_iter().flatten() {
                 self.raw.destroy_pipeline(pipeline, None);
             }
             self.raw.destroy_pipeline(self.pipeline, None);
@@ -1434,10 +1549,13 @@ impl Drop for Buffer {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Push(pub [u32; 16]);
+// Host-only pipeline selection for a complete expert bank. The Direct shader
+// reads descriptor zero when bit 512 is clear and honours the routed GGUF offset.
+pub(crate) const BANK_WEIGHT_ARRAY: u32 = 1024;
 impl Push {
     fn is_word_expert(&self) -> bool {
         // Q8 activations, Direct expert weights, whole K blocks and aligned scales.
-        self.0[0] == 0 && self.0[15] & (512 | 32) == (512 | 32)
+        self.0[0] == 0 && self.0[15] & (512 | BANK_WEIGHT_ARRAY) != 0 && self.0[15] & 32 != 0
             && matches!(self.0[3], 12 | 14) && self.0[1] % 256 == 0
             && self.0[11] % 32 == 0
     }
@@ -1592,7 +1710,7 @@ impl Commands {
             );
         }
         push.0[14] = actual[0];
-        let array_weights = push.0[0] == 0 && push.0[15] & 512 != 0;
+        let array_weights = push.0[0] == 0 && push.0[15] & (512 | BANK_WEIGHT_ARRAY) != 0;
         #[cfg(test)]
         let array_weights = array_weights || self.device.diagnostic_pipeline_mode != DiagnosticPipelineMode::Production;
         let mut compute = if array_weights {
@@ -1601,7 +1719,9 @@ impl Commands {
             ComputePipeline { set_layout: self.device.set_layout, pipeline_layout: self.device.pipeline_layout, pipeline: self.device.pipeline }
         };
         if let Some(shaders) = &self.device.fast_decode {
-            if push.is_word_expert() {
+            if push.0[0] == HEAD_NORM_ROPE {
+                compute.pipeline = shaders.head_norm_rope.context("missing head normalization/rotation pipeline")?;
+            } else if push.is_word_expert() {
                 compute.pipeline = shaders.words;
             } else if push.is_f32_router(actual) {
                 if let Some(router) = shaders.router {
@@ -1706,44 +1826,46 @@ impl Commands {
             .collect();
         unsafe { self.device.raw.update_descriptor_sets(&writes, &[]) };
     }
-    /// Update a completed graph's dynamically-uniform expert array. Callers
-    /// retain all source Arc leases until the consuming submission fence.
-    pub(crate) fn update_weight_slots(
+    /// Write all projection arrays in one driver call. The caller retains the
+    /// source leases until the consuming submission completes.
+    pub(crate) fn update_weight_arrays<'a, const N: usize>(
         &self,
-        set: vk::DescriptorSet,
-        weights: &[Arc<Buffer>],
+        sets: [vk::DescriptorSet; N],
+        slots: usize,
+        weight: impl Fn(usize, usize) -> &'a Buffer,
     ) -> Result<()> {
         ensure!(
             self.device.direct_experts && !self.inflight,
             "direct weight descriptors require an idle compatible command owner"
         );
         ensure!(
-            !weights.is_empty() && weights.len() <= 8,
+            (1..=8).contains(&slots),
             "direct expert array requires 1..=8 buffers"
         );
-        ensure!(
-            weights.iter().all(|b| Arc::ptr_eq(&b.device, &self.device)),
-            "cross-device expert descriptor"
-        );
-        let infos: Vec<_> = (0..8)
-            .map(|i| {
-                let buffer = &weights[i.min(weights.len() - 1)];
-                vk::DescriptorBufferInfo::default()
+        let mut infos = [[vk::DescriptorBufferInfo::default(); 8]; N];
+        for (matrix, array) in infos.iter_mut().enumerate() {
+            for (slot, info) in array[..slots].iter_mut().enumerate() {
+                let buffer = weight(matrix, slot);
+                ensure!(
+                    Arc::ptr_eq(&buffer.device, &self.device),
+                    "cross-device expert descriptor"
+                );
+                *info = vk::DescriptorBufferInfo::default()
                     .buffer(buffer.raw)
-                    .offset(0)
-                    .range(buffer.size)
-            })
-            .collect();
-        unsafe {
-            self.device.raw.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&infos)],
-                &[],
-            )
-        };
+                    .range(buffer.size);
+            }
+            // Every descriptor in the fixed-size shader array must be valid.
+            let last = array[slots - 1];
+            array[slots..].fill(last);
+        }
+        let writes: [_; N] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&infos[i])
+        });
+        unsafe { self.device.raw.update_descriptor_sets(&writes, &[]) };
         Ok(())
     }
     /// For a dynamic graph whose operation leases have been dropped after its
@@ -2059,6 +2181,63 @@ mod selection_tests {
             integer_dot_extension: false,
             heap_budgets: None,
         }
+    }
+
+    #[test]
+    fn attention_shuffle_requires_compatible_gpu_cache_and_compute_subgroup() {
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        subgroup.subgroup_size = 64;
+        subgroup.supported_operations = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::SHUFFLE;
+        subgroup.supported_stages = vk::ShaderStageFlags::COMPUTE;
+        assert!(AttentionShaders::supports_shuffle(KvPlacement::Gpu, &subgroup));
+        assert!(!AttentionShaders::supports_shuffle(KvPlacement::Ram, &subgroup));
+        subgroup.subgroup_size = 32;
+        assert!(!AttentionShaders::supports_shuffle(KvPlacement::Gpu, &subgroup));
+        subgroup.subgroup_size = 64;
+        subgroup.supported_stages = vk::ShaderStageFlags::FRAGMENT;
+        assert!(!AttentionShaders::supports_shuffle(KvPlacement::Gpu, &subgroup));
+        subgroup.supported_stages = vk::ShaderStageFlags::COMPUTE;
+        for incomplete in [vk::SubgroupFeatureFlags::BASIC, vk::SubgroupFeatureFlags::SHUFFLE] {
+            subgroup.supported_operations = incomplete;
+            assert!(!AttentionShaders::supports_shuffle(KvPlacement::Gpu, &subgroup));
+        }
+    }
+
+    #[test]
+    fn attention_shuffle_dispatch_uses_occupied_length_and_preserves_fallbacks() {
+        // No handles are submitted. The selected grid distinguishes the kernels.
+        let pipeline = Some(vk::Pipeline::null());
+        let mut shaders = AttentionShaders {
+            scores: pipeline, values: pipeline, grouped_scores: pipeline, unrolled_values: pipeline,
+            max_groups_x: 65_535, ..AttentionShaders::default()
+        };
+        let grid = |shaders: &AttentionShaders, op, tokens| {
+            let mut push = Push::new(op);
+            push.0[1..6].copy_from_slice(&[tokens, 32, 4, 128, 65_535]);
+            let groups = if op == 4 { [tokens, 32, 1] } else { [32, 1, 1] };
+            shaders.select(&push, groups).map(|(_, g)| g)
+        };
+        for tokens in [2048_u32, 4095, 4096, 4097, 40_960] {
+            assert_eq!(grid(&shaders, 4, tokens), Some([tokens.div_ceil(16), 4, 1]));
+            assert_eq!(grid(&shaders, 5, tokens), Some([4, 32, 1]));
+        }
+        for tokens in [2047_u32, 40_961] {
+            assert_eq!(grid(&shaders, 4, tokens), Some([tokens.div_ceil(4), 32, 1]));
+            assert_eq!(grid(&shaders, 5, tokens), Some([32, 1, 1]));
+        }
+        // Each pipeline may fail to compile independently.
+        shaders.grouped_scores = None;
+        assert_eq!(grid(&shaders, 4, 4096), Some([1024, 32, 1]));
+        assert_eq!(grid(&shaders, 5, 4096), Some([4, 32, 1]));
+        shaders.unrolled_values = None;
+        assert_eq!(grid(&shaders, 5, 4096), Some([32, 1, 1]));
+        shaders.grouped_scores = pipeline;
+        shaders.unrolled_values = pipeline;
+        shaders.max_groups_x = 256;
+        assert_eq!(grid(&shaders, 4, 4096), Some([256, 4, 1]));
+        assert_eq!(grid(&shaders, 4, 4097), None);
+        shaders.max_groups_x = 3;
+        assert_eq!(grid(&shaders, 5, 4096), None);
     }
 
     #[test]

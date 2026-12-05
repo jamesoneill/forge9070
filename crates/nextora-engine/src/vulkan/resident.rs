@@ -6,8 +6,10 @@ mod speculative_gpu_tests;
 #[cfg(test)]
 #[path = "target_tap_gpu_tests.rs"]
 mod target_tap_gpu_tests;
+mod expert_banks;
+use expert_banks::ExpertBanks;
 use super::context::{
-    Buffer, Commands, Device, DeviceOptions, KvPlacement, Operation, Push, bytes_of_f32,
+    Buffer, Commands, Device, DeviceOptions, HEAD_NORM_ROPE, KvPlacement, Operation, Push, bytes_of_f32,
     bytes_of_f32_mut, float_bytes,
 };
 use crate::{
@@ -35,9 +37,18 @@ struct Shape {
     row_bytes: usize,
 }
 #[derive(Debug)]
+struct ExpertStack {
+    name: String,
+    key: TensorKey,
+    shape: Shape,
+    matrix_bytes: usize,
+}
+#[derive(Debug)]
 pub struct GpuModel {
     device: Arc<Device>,
     cache: Option<super::hybrid::GpuMatvecExecutor>,
+    banks: ExpertBanks,
+    bank_layer_steps: AtomicU64,
     source: Arc<Gguf>,
     cpu_experts: AtomicU64,
     gpu_experts: AtomicU64,
@@ -47,6 +58,10 @@ pub struct GpuModel {
     direct_source_bytes: AtomicU64,
     sparse_profile: SparseProfile,
     routing_poll_budget: std::time::Duration,
+    long_routing_poll: bool,
+    long_poll_hits: AtomicU64,
+    long_poll_misses: AtomicU64,
+    long_poll_skips: AtomicU64,
     routing_poll_hits: AtomicU64,
     routing_poll_misses: AtomicU64,
     routing_poll_ns: AtomicU64,
@@ -56,11 +71,15 @@ pub struct GpuModel {
     config: Config,
     weights: BTreeMap<String, Arc<Buffer>>,
     shapes: BTreeMap<String, Shape>,
+    expert_stacks: Vec<[ExpertStack; 3]>,
     owner: Arc<()>,
     weight_bytes: usize,
     output: String,
     rope_frequencies: Option<Vec<f32>>,
     kv_plan: KvMemoryPlan,
+    kv_growths: AtomicU64,
+    kv_migration_bytes: AtomicU64,
+    kv_migration_submissions: AtomicU64,
     full_context_minimum_peak: AtomicU64,
     full_context_ram_peak: AtomicU64,
 }
@@ -162,6 +181,7 @@ pub struct GpuSequence {
     residual: Arc<Buffer>,
     sparse: Option<SparseSequence>,
     kv_capacity: usize,
+    kv_operations: Vec<std::ops::Range<usize>>,
     rope: Option<RopeTables>,
     project: Vec<GraphOp>,
     logits: Arc<Buffer>,
@@ -200,6 +220,8 @@ struct SparseSequence {
     packed_graphs: Vec<Option<Arc<[GraphOp]>>>,
     dynamic_descriptors_used: bool,
     routes: Vec<usize>,
+    // Each host-routed layer learns its own fence latency for this request.
+    route_poll: Vec<RoutePoll>,
     dummy: Arc<Buffer>,
     input: Arc<Buffer>,
     gate: Arc<Buffer>,
@@ -210,17 +232,44 @@ struct SparseSequence {
     upload: Arc<Buffer>,
     routing_readback: Arc<Buffer>,
     quant: Option<QuantScratch>,
-    packed_weights: [Arc<Buffer>; 3],
+    packed_weights: Option<[Arc<Buffer>; 3]>,
     packed_selection: Arc<Buffer>,
-    packed_leases: Vec<Arc<Buffer>>,
+    packed_leases: Vec<Option<Arc<Buffer>>>,
     weight_staging: Arc<Buffer>,
     pending_upload: Option<super::hybrid::PreparedBatch>,
-    cpu_routes: Vec<f32>,
+    // Pairs of (expert id, weight), followed by the shader status word.
+    route_packet: Vec<f32>,
+    recent_cpu_fallback: Vec<bool>,
     cpu_input: Vec<f32>,
     cpu_gate: Vec<f32>,
     cpu_up: Vec<f32>,
     cpu_output: Vec<f32>,
     selected: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RoutePoll {
+    misses: u8,
+    skip: u8,
+}
+
+impl RoutePoll {
+    fn should_sample(&mut self) -> bool {
+        if self.skip == 0 { return true; }
+        self.skip -= 1;
+        false
+    }
+
+    fn observe(&mut self, signaled: bool) {
+        if signaled {
+            *self = Self::default();
+        } else {
+            // Retry a single miss immediately, then sample every 2, 4, 8,
+            // 16 or 32 decode tokens. A sampled hit restores polling at once.
+            self.misses = self.misses.saturating_add(1).min(6);
+            self.skip = (1 << (self.misses - 1)) - 1;
+        }
+    }
 }
 
 impl GpuSequence {
@@ -233,6 +282,9 @@ impl GpuSequence {
             "GPU sequence failed during submission and must be recreated"
         );
         self.position = 0;
+        if let Some(sparse) = &mut self.sparse {
+            sparse.route_poll.fill(RoutePoll::default());
+        }
         Ok(())
     }
     /// Diagnostic snapshot of the initialized F32 attention-cache prefix. Normal
@@ -375,14 +427,14 @@ fn append(
 ) -> Result<()> {
     let operation = commands.operation(push, buffers, groups)?;
     let mut continues_barrier_group = false;
-    if commands.device.group_compute_barriers && operation.push.0[0] <= 2 {
+    if commands.device.group_compute_barriers && matches!(operation.push.0[0], 0..=2 | HEAD_NORM_ROPE) {
         // GEMV, RMS and RoPE each write just binding 3. Binding 6 is a
         // separate status word updated only with atomic OR. Direct weights
         // rebound at binding 0 are immutable cache allocations distinct from
         // all graph scratch buffers. Treat every other binding as accessed.
         for previous in graph.iter().rev() {
             let earlier = &previous.operation;
-            if earlier.push.0[0] > 2
+            if !matches!(earlier.push.0[0], 0..=2 | HEAD_NORM_ROPE)
                 || earlier.buffers.iter().any(|buffer| Arc::ptr_eq(buffer, &operation.buffers[3]))
                 || operation.buffers.iter().any(|buffer| Arc::ptr_eq(buffer, &earlier.buffers[3]))
             {
@@ -441,10 +493,11 @@ the cap cannot make a model larger than the GPU fit",
 }
 
 /// Payload accounting excludes evictable expert weights. A growing contiguous
-/// cache temporarily retains one old layer while its replacement is installed.
+/// cache can temporarily retain one old key or value buffer at its peak.
 #[derive(Clone, Copy, Debug)]
 struct KvMemoryPlan {
     row_bytes: usize,
+    bytes_per_token: u64,
     full_payload: u64,
     attention_scratch: u64,
     growth_overlap: u64,
@@ -452,10 +505,12 @@ struct KvMemoryPlan {
 impl KvMemoryPlan {
     fn new(config: &Config, row_bytes: usize, compact: bool) -> Result<Self> {
         let context = config.context_length;
-        let full_payload = (row_bytes as u64)
-            .checked_mul(context as u64)
-            .and_then(|n| n.checked_mul(config.block_count as u64))
+        let bytes_per_token = (row_bytes as u64)
+            .checked_mul(config.block_count as u64)
             .and_then(|n| n.checked_mul(2))
+            .context("KV token size overflow")?;
+        let full_payload = bytes_per_token
+            .checked_mul(context as u64)
             .context("full context KV byte overflow")?;
         let attention_elements = if compact {
             config
@@ -470,19 +525,34 @@ impl KvMemoryPlan {
         let mut old_capacity = 0;
         while capacity < context {
             old_capacity = capacity;
-            capacity = capacity.saturating_mul(2).min(context);
+            capacity = crate::memory::next_kv_capacity(capacity, bytes_per_token, context);
         }
         let growth_overlap = (row_bytes as u64)
             .checked_mul(old_capacity as u64)
-            .and_then(|n| n.checked_mul(2))
             .context("KV growth overlap overflow")?;
         Ok(Self {
             row_bytes,
+            bytes_per_token,
             full_payload,
             attention_scratch: float_bytes(attention_elements)? as u64,
             growth_overlap,
         })
     }
+    fn capacity_for(&self, mut current: usize, required: usize, context: usize) -> usize {
+        debug_assert!(current > 0 && required <= context);
+        while current < required {
+            current = crate::memory::next_kv_capacity(current, self.bytes_per_token, context);
+        }
+        current
+    }
+
+    // While some buffers are still small, their unallocated growth pays for
+    // keeping more than one source buffer alive. Never exceed the payload
+    // peak of growing one buffer at a time (final payload + one old buffer).
+    fn migration_buffers(old: usize, new: usize, remaining: usize) -> usize {
+        1 + (((remaining - 1) as u128 * (new - old) as u128) / new as u128) as usize
+    }
+
     fn minimum_peak(&self, fixed_bytes: u64) -> Result<u64> {
         fixed_bytes
             .checked_add(self.full_payload)
@@ -496,7 +566,7 @@ impl KvMemoryPlan {
         let peak = self.minimum_peak(fixed_bytes)?;
         ensure!(
             peak <= budget,
-            "full context requires at least {peak} {location} bytes ({:.3} GiB), including all KV history, fixed state, and one-layer growth overlap; allocation budget is {budget} bytes ({:.3} GiB)",
+            "full context requires at least {peak} {location} bytes ({:.3} GiB), including all KV history, fixed state, and growth overlap; allocation budget is {budget} bytes ({:.3} GiB)",
             peak as f64 / (1024.0 * 1024.0 * 1024.0),
             budget as f64 / (1024.0 * 1024.0 * 1024.0)
         );
@@ -511,7 +581,12 @@ impl GpuModel {
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
     ) -> Result<Self> {
-        Self::load_impl(source, context, options, progress, None)
+        let requested = if source.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("qwen3moe") {
+            ExpertBanks::requested(&options)?
+        } else {
+            ExpertBanks::default()
+        };
+        Self::load_impl(source, context, options, progress, requested, None)
     }
 
     pub(crate) fn load_on_device(
@@ -524,7 +599,7 @@ impl GpuModel {
             && device.kv_precision == super::KvPrecision::F32
             && device.kv_placement == KvPlacement::Gpu,
             "managed Vulkan residency requires F32 GPU KV and standard arithmetic");
-        Self::load_impl(source, context, DeviceOptions::default(), progress, Some(device))
+        Self::load_impl(source, context, DeviceOptions::default(), progress, ExpertBanks::default(), Some(device))
     }
 
     fn load_impl(
@@ -532,6 +607,7 @@ impl GpuModel {
         context: usize,
         options: DeviceOptions,
         progress: super::UploadProgress<'_>,
+        requested: ExpertBanks,
         shared: Option<Arc<Device>>,
     ) -> Result<Self> {
         // Reuse the independent loader's geometry/semantic validation, never
@@ -591,7 +667,7 @@ impl GpuModel {
             );
             (
                 fixed_minimum,
-                kv_plan.check_location(0, device.host_budget, "RAM")?,
+                kv_plan.check_location(0, device.host_budget(), "RAM")?,
             )
         } else if compact {
             (kv_plan.check(fixed_minimum, device.budget)?, 0)
@@ -699,13 +775,36 @@ impl GpuModel {
         } else {
             std::time::Duration::ZERO
         };
-        let model = Self {
+        let mut expert_stacks = Vec::new();
+        if config.expert_count > 0 {
+            for layer in 0..config.block_count {
+                let stack = |projection: &str| -> Result<ExpertStack> {
+                    let name = format!("blk.{layer}.ffn_{projection}_exps.weight");
+                    let tensor = source.tensor(&name)?;
+                    let shape = shapes[&name].clone();
+                    let matrix_bytes = tensor.expert(0)?.bytes().len();
+                    Ok(ExpertStack {
+                        name,
+                        key: tensor.cache_key(),
+                        shape,
+                        matrix_bytes,
+                    })
+                };
+                expert_stacks.push([stack("gate")?, stack("up")?, stack("down")?]);
+            }
+        }
+        let mut model = Self {
             rope_frequencies,
             kv_plan,
+            kv_growths: AtomicU64::new(0),
+            kv_migration_bytes: AtomicU64::new(0),
+            kv_migration_submissions: AtomicU64::new(0),
             full_context_minimum_peak: AtomicU64::new(minimum_peak),
             full_context_ram_peak: AtomicU64::new(ram_peak),
             device,
             cache,
+            banks: ExpertBanks::default(),
+            bank_layer_steps: AtomicU64::new(0),
             source,
             cpu_experts: AtomicU64::new(0),
             gpu_experts: AtomicU64::new(0),
@@ -715,6 +814,10 @@ impl GpuModel {
             direct_source_bytes: AtomicU64::new(0),
             sparse_profile: SparseProfile::new(),
             routing_poll_budget,
+            long_routing_poll: std::env::var_os("NEXTORA_ADAPTIVE_ROUTING_POLL").is_none_or(|value| value != "0"),
+            long_poll_hits: AtomicU64::new(0),
+            long_poll_misses: AtomicU64::new(0),
+            long_poll_skips: AtomicU64::new(0),
             routing_poll_hits: AtomicU64::new(0),
             routing_poll_misses: AtomicU64::new(0),
             routing_poll_ns: AtomicU64::new(0),
@@ -725,10 +828,19 @@ impl GpuModel {
             config,
             weights,
             shapes,
+            expert_stacks,
             owner: Arc::new(()),
             weight_bytes,
             output,
         };
+        if model.config.expert_count > 0 && requested.layers() > 0 {
+            model.install_expert_banks(requested, &options, progress)?;
+        }
+        if let Some(limit) = options.ram_expert_bank_budget_bytes.filter(|limit| *limit > 0) {
+            ensure!(limit <= model.device.host_budget(), "expert RAM partition exceeds the Vulkan host budget");
+            let unused = limit.checked_sub(model.banks.ram_bytes).context("RAM expert bank partition exceeded")?;
+            model.device.return_bank_headroom(unused);
+        }
         if compact || ram {
             // A service must not advertise Ready before validating the actual
             // fixed graph/scratch cost as well as the complete future KV cache.
@@ -804,18 +916,23 @@ impl GpuModel {
         let fixed_minimum = dense
             .checked_add(plan.attention_scratch)
             .context("fit fixed-state overflow")?;
+        let banks = if config.expert_count > 0 { ExpertBanks::requested(options)? } else { ExpertBanks::default() };
         Ok(json!({
             "estimate":"payload_lower_bound; load validates actual fixed graph and working buffers",
             "configured_context_tokens":config.context_length,
             "kv_precision":options.kv_precision.as_str(),"kv_placement":options.kv_placement.as_str(),
             "kv_payload_bytes":plan.full_payload,"kv_growth_overlap_bytes":plan.growth_overlap,
             "attention_scratch_bytes":plan.attention_scratch,"resident_dense_weight_bytes":dense,
+            "requested_gpu_expert_bank_layers":banks.gpu, "requested_ram_expert_bank_layers":banks.ram,
             "gpu_minimum_peak_bytes":if options.kv_placement.is_gpu() { plan.minimum_peak(fixed_minimum)? } else { fixed_minimum },
             "ram_context_minimum_peak_bytes":if options.kv_placement == KvPlacement::Ram { plan.minimum_peak(0)? } else { 0 },
         }))
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    pub(super) fn expert_bank_usage(&self) -> (usize, u64) {
+        (self.banks.layers(), self.banks.ram_bytes)
     }
     pub fn context(&self) -> usize {
         self.config.context_length
@@ -830,6 +947,12 @@ impl GpuModel {
         let mut stats = self.device.stats();
         stats["resident_weight_payload_bytes"] = json!(self.weight_bytes);
         stats["kv_precision"] = json!(self.device.kv_precision.as_str());
+        stats["fused_head_norm_rope"] = json!(
+            self.device.fused_head_norm_rope() && self.config.head_dim == 128 && self.rope_frequencies.is_none()
+        );
+        stats["kv_growths"] = json!(self.kv_growths.load(Ordering::Relaxed));
+        stats["kv_migration_bytes"] = json!(self.kv_migration_bytes.load(Ordering::Relaxed));
+        stats["kv_migration_submissions"] = json!(self.kv_migration_submissions.load(Ordering::Relaxed));
         stats["full_context_kv_payload_bytes"] = json!(self.kv_plan.full_payload);
         stats["full_context_attention_scratch_bytes"] = json!(self.kv_plan.attention_scratch);
         stats["full_context_kv_growth_overlap_bytes"] = json!(self.kv_plan.growth_overlap);
@@ -847,6 +970,10 @@ impl GpuModel {
         if !self.routing_poll_budget.is_zero() {
             stats["routing_fence_poll"] = json!({
                 "budget_us": self.routing_poll_budget.as_micros() as u64,
+                "adaptive_long_decode": self.long_routing_poll,
+                "long_completed": self.long_poll_hits.load(Ordering::Relaxed),
+                "long_blocked_after_poll": self.long_poll_misses.load(Ordering::Relaxed),
+                "long_backoff_waits": self.long_poll_skips.load(Ordering::Relaxed),
                 "completed": self.routing_poll_hits.load(Ordering::Relaxed),
                 "blocked_after_poll": self.routing_poll_misses.load(Ordering::Relaxed),
                 "host_poll_ms": self.routing_poll_ns.load(Ordering::Relaxed) as f64 / 1e6,
@@ -868,6 +995,13 @@ impl GpuModel {
         stats["cpu_expert_fallbacks"] = json!(self.cpu_experts.load(Ordering::Relaxed));
         stats["gpu_expert_executions"] = json!(self.gpu_experts.load(Ordering::Relaxed));
         stats["selected_experts_omitted"] = json!(0);
+        stats["expert_banks"] = json!({
+            "gpu_layers": self.banks.gpu,
+            "ram_layers": self.banks.ram,
+            "gpu_bytes": self.banks.gpu_bytes,
+            "ram_bytes": self.banks.ram_bytes,
+            "device_routed_layer_steps": self.bank_layer_steps.load(Ordering::Relaxed),
+        });
         stats["batched_expert_layers"] = json!(self.packed_layers.load(Ordering::Relaxed));
         stats["gpu_expert_pack_bytes"] = json!(self.packed_bytes.load(Ordering::Relaxed));
         stats["direct_expert_layers"] = json!(self.direct_layers.load(Ordering::Relaxed));
@@ -981,8 +1115,16 @@ impl GpuModel {
             .flags(u32::from(selected) | u32::from(individual_inputs) * 2);
         let quant = quant.filter(|_| matches!(s.ty, 12 | 14) && s.width % 256 == 0);
         if let Some(quant) = quant {
-            self.quantize(commands, graph, quant, input, status, 0, s.width)?;
+            let count = s.width.checked_mul(if individual_inputs { groups[2] } else { 1 })
+                .context("expert activation span overflow")?;
+            self.quantize(commands, graph, quant, input, status, 0, count)?;
             p.0[15] |= 32;
+        }
+        if selected && self.use_direct_experts() {
+            // Pick the same array-layout shader as the sparse Direct graph.
+            // With bit 512 clear, its binding zero addresses a single bank
+            // and its shader reads the expert ID from the router.
+            p.0[15] |= super::context::BANK_WEIGHT_ARRAY;
         }
         append(
             commands,
@@ -1015,6 +1157,7 @@ impl GpuModel {
             Arc::clone(&self.device),
             c.block_count
                 .checked_mul(if self.device.fast_math { 40 } else { 24 })
+                .and_then(|n| n.checked_add(self.banks.layers().checked_mul(7)?))
                 .and_then(|n| n.checked_add(8))
                 .context("graph descriptor bound overflow")?,
         )?;
@@ -1133,6 +1276,7 @@ impl GpuModel {
         };
         let mut forward = Vec::new();
         let mut block_ends = Vec::with_capacity(c.block_count);
+        let mut kv_operations = Vec::with_capacity(c.block_count);
         let mut project = Vec::new();
         let emb = self.shape("token_embd.weight")?;
         let groups = elements_groups(&commands, c.embedding_length)?;
@@ -1218,18 +1362,24 @@ impl GpuModel {
                 false,
                 quant.as_ref(),
             )?;
-            for (buffer, heads, norm_name) in [
+            let heads_to_rotate = [
                 (&query, c.head_count, "attn_q_norm"),
                 (&key, c.head_count_kv, "attn_k_norm"),
-            ] {
+            ];
+            let fused = self.device.fused_head_norm_rope() && c.head_dim == 128 && rope.is_none();
+            // Q and K are independent until attention. Group their normalizations
+            // together, then their rotations, when using the separate kernels.
+            for (buffer, heads, norm_name) in heads_to_rotate {
                 let groups = commands.groups(heads)?;
+                let push = Push::new(if fused { HEAD_NORM_ROPE } else { 1 })
+                    .n(0, c.head_dim)?
+                    .n(1, heads)?
+                    .f(0, c.rms_epsilon)
+                    .f(1, c.rope_base);
                 append(
                     &mut commands,
                     &mut forward,
-                    Push::new(1)
-                        .n(0, c.head_dim)?
-                        .n(1, heads)?
-                        .f(0, c.rms_epsilon),
+                    push,
                     bindings(
                         &dummy,
                         self.weight(&name(norm_name))?,
@@ -1241,33 +1391,38 @@ impl GpuModel {
                         &status,
                     ),
                     groups,
-                    Dynamic::Fixed,
-                )?;
-                let groups = elements_groups(&commands, heads * (c.head_dim / 2))?;
-                append(
-                    &mut commands,
-                    &mut forward,
-                    Push::new(2)
-                        .n(0, c.head_dim)?
-                        .n(1, heads)?
-                        .f(0, c.rope_base)
-                        .f(1, c.rope_attention_factor())
-                        .flags(if rope.is_some() { 256 } else { 0 }),
-                    bindings(
-                        &dummy,
-                        &dummy,
-                        buffer,
-                        rope.as_ref().map(|tables| &tables.device).unwrap_or(&dummy),
-                        buffer,
-                        &dummy,
-                        &dummy,
-                        &status,
-                    ),
-                    groups,
-                    Dynamic::Rope,
+                    if fused { Dynamic::Rope } else { Dynamic::Fixed },
                 )?;
             }
+            if !fused {
+                for (buffer, heads, _) in heads_to_rotate {
+                    let groups = elements_groups(&commands, heads * (c.head_dim / 2))?;
+                    append(
+                        &mut commands,
+                        &mut forward,
+                        Push::new(2)
+                            .n(0, c.head_dim)?
+                            .n(1, heads)?
+                            .f(0, c.rope_base)
+                            .f(1, c.rope_attention_factor())
+                            .flags(if rope.is_some() { 256 } else { 0 }),
+                        bindings(
+                            &dummy,
+                            &dummy,
+                            buffer,
+                            rope.as_ref().map(|tables| &tables.device).unwrap_or(&dummy),
+                            buffer,
+                            &dummy,
+                            &dummy,
+                            &status,
+                        ),
+                        groups,
+                        Dynamic::Rope,
+                    )?;
+                }
+            }
             let groups = elements_groups(&commands, kv_width)?;
+            let kv_begin = forward.len();
             append(
                 &mut commands,
                 &mut forward,
@@ -1373,6 +1528,7 @@ impl GpuModel {
                     Dynamic::Attention,
                 )?;
             }
+            kv_operations.push(kv_begin..forward.len());
             self.matrix(
                 &mut commands,
                 &mut forward,
@@ -1453,36 +1609,38 @@ impl GpuModel {
                     [1, 1, 1],
                     Dynamic::Fixed,
                 )?;
-                forward.last_mut().unwrap().dynamic = Dynamic::Experts;
-            } else {
+                if layer >= self.banks.layers() {
+                    forward.last_mut().unwrap().dynamic = Dynamic::Experts;
+                }
+            }
+            if c.expert_count == 0 || layer < self.banks.layers() {
+                let banked = c.expert_count > 0;
                 self.matrix(
                     &mut commands,
                     &mut forward,
-                    &name("ffn_gate"),
+                    &name(if banked { "ffn_gate_exps" } else { "ffn_gate" }),
                     &normalized,
                     &gate,
                     &selection,
                     &status,
                     &dummy,
-                    false,
+                    banked,
                     false,
                     quant.as_ref(),
                 )?;
                 self.matrix(
                     &mut commands,
                     &mut forward,
-                    &name("ffn_up"),
+                    &name(if banked { "ffn_up_exps" } else { "ffn_up" }),
                     &normalized,
                     &up,
                     &selection,
                     &status,
                     &dummy,
-                    false,
+                    banked,
                     false,
                     quant.as_ref(),
                 )?;
-            }
-            if c.expert_count == 0 {
                 let groups = elements_groups(&commands, ffn * slots)?;
                 append(
                     &mut commands,
@@ -1495,16 +1653,23 @@ impl GpuModel {
                 self.matrix(
                     &mut commands,
                     &mut forward,
-                    &name("ffn_down"),
+                    &name(if banked { "ffn_down_exps" } else { "ffn_down" }),
                     &gate,
-                    &projected,
+                    if banked { &expert_output } else { &projected },
                     &selection,
                     &status,
                     &dummy,
-                    false,
-                    false,
+                    banked,
+                    banked,
                     quant.as_ref(),
                 )?;
+                if banked {
+                    let groups = elements_groups(&commands, c.embedding_length)?;
+                    append(&mut commands, &mut forward,
+                        Push::new(10).n(0, c.embedding_length)?.n(1, slots)?,
+                        bindings(&dummy, &dummy, &expert_output, &dummy, &projected, &dummy, &selection, &status),
+                        groups, Dynamic::Fixed)?;
+                }
             }
             let groups = elements_groups(&commands, c.embedding_length)?;
             append(
@@ -1553,10 +1718,10 @@ impl GpuModel {
             false,
             quant.as_ref(),
         )?;
-        let sparse = if self.cache.is_some() {
+        let sparse = if self.cache.is_some() && self.banks.layers() < c.block_count {
             let packed_size = |suffix: &str| -> Result<usize> {
                 let mut bytes = 0;
-                for layer in 0..c.block_count {
+                for layer in self.banks.layers()..c.block_count {
                     let shape = self.shape(&format!("blk.{layer}.{suffix}.weight"))?;
                     bytes = bytes.max(
                         shape
@@ -1568,11 +1733,15 @@ impl GpuModel {
                 }
                 Ok(bytes.div_ceil(4))
             };
-            let packed_weights = [
-                storage(packed_size("ffn_gate_exps")?)?,
-                storage(packed_size("ffn_up_exps")?)?,
-                storage(packed_size("ffn_down_exps")?)?,
-            ];
+            let packed_weights = if self.use_direct_experts() {
+                None
+            } else {
+                Some([
+                    storage(packed_size("ffn_gate_exps")?)?,
+                    storage(packed_size("ffn_up_exps")?)?,
+                    storage(packed_size("ffn_down_exps")?)?,
+                ])
+            };
             let routes: Vec<f32> = (0..slots).flat_map(|slot| [slot as f32, 1.0]).collect();
             self.cache
                 .as_ref()
@@ -1589,10 +1758,11 @@ impl GpuModel {
                 )?,
                 packed_graphs: (0..c.block_count).map(|_| None).collect(),
                 dynamic_descriptors_used: false,
+                route_poll: vec![RoutePoll::default(); c.block_count - self.banks.layers()],
                 quant: quant.clone(),
                 packed_weights,
                 packed_selection,
-                packed_leases: Vec::new(),
+                packed_leases: Vec::with_capacity(slots * 3),
                 commands: Commands::new(
                     Arc::clone(&self.device),
                     slots
@@ -1620,7 +1790,8 @@ impl GpuModel {
                     (self.device.budget / 32).clamp(4096, 64 * 1024 * 1024) as usize
                 )?,
                 pending_upload: None,
-                cpu_routes: vec![0.0; slots * 2],
+                route_packet: vec![0.0; slots * 2 + 1],
+                recent_cpu_fallback: vec![false; c.block_count],
                 cpu_input: vec![0.0; c.embedding_length],
                 cpu_gate: vec![0.0; ffn],
                 cpu_up: vec![0.0; ffn],
@@ -1654,7 +1825,7 @@ impl GpuModel {
                     .saturating_sub(initialized_payload);
                 let peak =
                     self.kv_plan
-                        .check_location(ram_fixed, self.device.host_budget, "RAM")?;
+                        .check_location(ram_fixed, self.device.host_budget(), "RAM")?;
                 self.full_context_ram_peak
                     .fetch_max(peak, Ordering::Relaxed);
             } else {
@@ -1678,6 +1849,7 @@ impl GpuModel {
             residual,
             sparse,
             kv_capacity,
+            kv_operations,
             rope,
             project,
             logits,
@@ -2008,6 +2180,17 @@ impl GpuModel {
         tokens: &[u32],
         out: &mut Step,
     ) -> Result<()> {
+        self.prefill_chunk_into(sequence, tokens, 0, out)
+    }
+
+    pub(super) fn prefill_chunk_into(
+        &self,
+        sequence: &mut GpuSequence,
+        tokens: &[u32],
+        reserve_until: usize,
+        out: &mut Step,
+    ) -> Result<()> {
+        ensure!(reserve_until <= self.context(), "GPU context capacity exceeded");
         ensure!(
             Arc::ptr_eq(&self.owner, &sequence.owner),
             "GPU sequence belongs to a different model"
@@ -2032,26 +2215,40 @@ impl GpuModel {
         // activations and KV resident. A failed chunk poisons this sequence;
         // it cannot be mistaken for an unchanged reusable request state.
         let start = sequence.position;
-        if self.cache.is_some() {
+        // Reserve for the known prompt before its first dispatch. A fresh
+        // prompt then crosses capacity boundaries without copying KV history.
+        if let Err(error) = self.ensure_capacity(sequence, reserve_until.max(start + tokens.len())) {
+            sequence.poisoned = true;
+            return Err(error);
+        }
+        if sequence.sparse.is_some() {
             let result = self.execute_sparse(sequence, tokens, out);
             if let Err(error) = result {
                 sequence.position = start;
                 sequence.poisoned = true;
                 return Err(error);
             }
-            return Ok(());
-        }
-        for (chunk_index, chunk) in tokens.chunks(32).enumerate() {
-            let last = (chunk_index + 1) * 32 >= tokens.len();
-            let result = self
-                .ensure_capacity(sequence, sequence.position + chunk.len())
-                .and_then(|()| self.execute_chunk(sequence, chunk, last, out));
-            if let Err(error) = result {
-                sequence.position = start;
-                sequence.poisoned = true;
-                return Err(error);
+        } else {
+            let bank_profile = (self.banks.layers() > 0 && self.sparse_profile.enabled)
+                .then(|| self.sparse_profile.phase(tokens.len() == 1));
+            for (chunk_index, chunk) in tokens.chunks(32).enumerate() {
+                let last = (chunk_index + 1) * 32 >= tokens.len();
+                let result = self.execute_chunk(sequence, chunk, last, out, bank_profile);
+                if let Err(error) = result {
+                    sequence.position = start;
+                    sequence.poisoned = true;
+                    return Err(error);
+                }
+                sequence.position += chunk.len();
             }
-            sequence.position += chunk.len();
+        }
+        if self.banks.layers() > 0 {
+            let layers = self.banks.layers() as u64 * tokens.len() as u64;
+            self.bank_layer_steps.fetch_add(layers, Ordering::Relaxed);
+            self.gpu_experts.fetch_add(layers * self.config.experts_per_token as u64, Ordering::Relaxed);
+            if self.sparse_profile.enabled {
+                self.sparse_profile.phase(tokens.len() == 1).layers.fetch_add(layers, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -2059,9 +2256,9 @@ impl GpuModel {
         if required <= s.kv_capacity {
             return Ok(());
         }
-        let capacity = required
-            .max(s.kv_capacity.saturating_mul(2))
-            .min(self.context());
+        let capacity = self
+            .kv_plan
+            .capacity_for(s.kv_capacity, required, self.context());
         let bytes = self
             .kv_plan
             .row_bytes
@@ -2072,71 +2269,86 @@ impl GpuModel {
             .row_bytes
             .checked_mul(s.position)
             .context("KV prefix overflow")?;
-        // Replace one layer at a time, so the temporary overlap is a single old
-        // layer rather than another copy of the entire attention cache.
-        for layer in 0..s.keys.len() {
-            if let Some(cache) = self
-                .cache
-                .as_ref()
-                .filter(|_| self.device.kv_placement.is_gpu())
-            {
-                cache.make_room(
-                    bytes
-                        .checked_mul(2)
-                        .and_then(|n| n.checked_add(128 * 1024))
-                        .context("KV allocation overflow")?,
-                )?;
-            }
-            let (key, value) = if self.device.kv_placement == KvPlacement::Ram {
-                (
-                    self.device.host_storage(bytes)?,
-                    self.device.host_storage(bytes)?,
-                )
+        let reserve = bytes
+            .checked_add(64 * 1024)
+            .context("KV allocation overflow")?;
+        let gpu_kv = self.device.kv_placement.is_gpu();
+        let allocate = || {
+            if self.device.kv_placement == KvPlacement::Ram {
+                self.device.host_storage(bytes)
             } else {
-                (self.device.storage(bytes)?, self.device.storage(bytes)?)
+                self.device.storage(bytes)
+            }
+        };
+        let mut first = 0;
+        let total = s.keys.len() * 2;
+        while first < total {
+            let count = if prefix == 0 {
+                1
+            } else {
+                KvMemoryPlan::migration_buffers(s.kv_capacity, capacity, total - first)
+                    .min(self.device.available_allocation_slots().max(1))
             };
-            let old_key = Arc::clone(&s.keys[layer]);
-            let old_value = Arc::clone(&s.values[layer]);
+            let mut replacements = Vec::with_capacity(count);
+            for _ in 0..count {
+                if let Some(cache) = &self.cache
+                    && (gpu_kv || self.device.available_allocation_slots() == 0)
+                {
+                    // RAM KV uses a separate byte budget but shares the
+                    // adapter's VkDeviceMemory allocation count with weights.
+                    cache.make_room(if gpu_kv { reserve } else { 0 })?;
+                }
+                replacements.push(allocate()?);
+            }
             if prefix > 0 {
                 s.commands.begin()?;
                 s.commands.compute_to_transfer();
-                unsafe {
-                    for (old, new) in [(&old_key, &key), (&old_value, &value)] {
-                        self.device.raw.cmd_copy_buffer(
-                            s.commands.raw,
-                            old.raw,
-                            new.raw,
-                            &[vk::BufferCopy {
-                                src_offset: 0,
-                                dst_offset: 0,
-                                size: prefix as u64,
-                            }],
-                        );
+                let region = [vk::BufferCopy::default().size(prefix as u64)];
+                for (index, new) in (first..).zip(&replacements) {
+                    let old = if index % 2 == 0 {
+                        &s.keys[index / 2]
+                    } else {
+                        &s.values[index / 2]
+                    };
+                    unsafe {
+                        self.device
+                            .raw
+                            .cmd_copy_buffer(s.commands.raw, old.raw, new.raw, &region);
                     }
                 }
                 s.commands.transfer_to_compute();
                 s.commands.submit()?;
+                self.kv_migration_submissions
+                    .fetch_add(1, Ordering::Relaxed);
+                self.kv_migration_bytes
+                    .fetch_add(prefix as u64 * count as u64, Ordering::Relaxed);
             }
-            for op in &mut s.forward {
-                let mut changed = false;
-                for binding in &mut op.operation.buffers {
-                    if Arc::ptr_eq(binding, &old_key) {
-                        *binding = Arc::clone(&key);
-                        changed = true;
-                    } else if Arc::ptr_eq(binding, &old_value) {
-                        *binding = Arc::clone(&value);
-                        changed = true;
+            for (index, new) in (first..).zip(replacements) {
+                let layer = index / 2;
+                let old = if index % 2 == 0 {
+                    &mut s.keys[layer]
+                } else {
+                    &mut s.values[layer]
+                };
+                for op in &mut s.forward[s.kv_operations[layer].clone()] {
+                    let mut changed = false;
+                    for binding in &mut op.operation.buffers {
+                        if Arc::ptr_eq(binding, old) {
+                            *binding = Arc::clone(&new);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        s.commands
+                            .update_set(op.operation.set, &op.operation.buffers);
                     }
                 }
-                if changed {
-                    s.commands
-                        .update_set(op.operation.set, &op.operation.buffers);
-                }
+                *old = new;
             }
-            s.keys[layer] = key;
-            s.values[layer] = value;
+            first += count;
         }
         s.kv_capacity = capacity;
+        self.kv_growths.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2190,6 +2402,12 @@ impl GpuModel {
     }
 
     fn record_range(commands: &Commands, graph: &[GraphOp], token: u32, position: usize) {
+        Self::record_range_with_rope(commands, graph, token, position, 0);
+    }
+
+    fn record_range_with_rope(
+        commands: &Commands, graph: &[GraphOp], token: u32, position: usize, rope_offset: usize,
+    ) {
         for (index, op) in graph.iter().enumerate() {
             let mut push = op.operation.push.clone();
             let mut groups = op.operation.groups;
@@ -2198,7 +2416,7 @@ impl GpuModel {
                 Dynamic::Embedding => push.0[2] = token,
                 Dynamic::Rope => {
                     push.0[3] = position as u32;
-                    push.0[10] = 0;
+                    push.0[10] = rope_offset as u32;
                 }
                 Dynamic::Store => push.0[2] = position as u32,
                 Dynamic::Scores => {
@@ -2219,48 +2437,54 @@ impl GpuModel {
         }
     }
 
-    fn copy_routing(&self, commands: &Commands, s: &GpuSequence, sparse: &SparseSequence) {
+    fn copy_routing(
+        &self,
+        commands: &Commands,
+        s: &GpuSequence,
+        sparse: &SparseSequence,
+        layer: usize,
+    ) {
         commands.compute_to_transfer();
-        let routes = sparse.cpu_routes.len() * 4;
-        let input = sparse.cpu_input.len() * 4;
-        unsafe {
-            for (source, offset, size) in [
-                (&sparse.selection, 0, routes),
-                (&sparse.input, routes, input),
-                (&s.status, routes + input, 4),
-            ] {
-                self.device.raw.cmd_copy_buffer(
-                    commands.raw,
-                    source.raw,
-                    sparse.routing_readback.raw,
-                    &[vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: offset as u64,
-                        size: size as u64,
-                    }],
-                );
-            }
+        let packet_bytes = sparse.route_packet.len() * 4;
+        let routes = packet_bytes - 4;
+        let copy = |src: &Buffer, offset: usize, bytes: usize| unsafe {
+            self.device.raw.cmd_copy_buffer(
+                commands.raw,
+                src.raw,
+                sparse.routing_readback.raw,
+                &[vk::BufferCopy::default()
+                    .dst_offset(offset as u64)
+                    .size(bytes as u64)],
+            );
+        };
+        copy(&sparse.selection, 0, routes);
+        copy(&s.status, routes, 4);
+        if sparse.recent_cpu_fallback[layer] {
+            // Under sustained memory pressure overlap the CPU expert's input
+            // transfer with the routing readback that is already required.
+            let bytes = sparse.cpu_input.len() * 4;
+            copy(&sparse.input, packet_bytes, bytes);
+            self.device
+                .readbacks
+                .fetch_add(bytes as u64, Ordering::Relaxed);
         }
         commands.transfer_to_host();
     }
 
     fn read_routing(&self, sparse: &mut SparseSequence) -> Result<()> {
-        let routes = sparse.cpu_routes.len() * 4;
-        let input = sparse.cpu_input.len() * 4;
-        let mut status = [0u8; 4];
-        sparse.routing_readback.read(routes + input, &mut status)?;
+        sparse
+            .routing_readback
+            .read(0, bytes_of_f32_mut(&mut sparse.route_packet))?;
+        let (status, routes) = sparse
+            .route_packet
+            .split_last()
+            .context("missing GPU routing status")?;
         ensure!(
-            u32::from_ne_bytes(status) == 0,
+            status.to_bits() == 0,
             "ordinary GPU routing produced a non-finite intermediate"
         );
-        sparse
-            .routing_readback
-            .read(0, bytes_of_f32_mut(&mut sparse.cpu_routes))?;
-        sparse
-            .routing_readback
-            .read(routes, bytes_of_f32_mut(&mut sparse.cpu_input))?;
         sparse.selected.clear();
-        for pair in sparse.cpu_routes.chunks_exact(2) {
+        for pair in routes.chunks_exact(2) {
             let id = pair[0];
             ensure!(
                 id.is_finite()
@@ -2278,13 +2502,49 @@ impl GpuModel {
             );
             sparse.selected.push(id);
         }
+        self.device
+            .readbacks
+            .fetch_add((sparse.route_packet.len() * 4) as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn read_expert_input(
+        &self,
+        commands: &mut Commands,
+        sparse: &mut SparseSequence,
+        staged: bool,
+    ) -> Result<()> {
+        let offset = sparse.route_packet.len() * 4;
+        if !staged {
+            // Routing and the previous forward submission have completed.
+            // The expert upload may already be recording on sparse.commands;
+            // use the sequence's independent command buffer for this transfer.
+            let bytes = sparse.cpu_input.len() * 4;
+            commands.begin()?;
+            commands.compute_to_transfer();
+            unsafe {
+                self.device.raw.cmd_copy_buffer(
+                    commands.raw,
+                    sparse.input.raw,
+                    sparse.routing_readback.raw,
+                    &[vk::BufferCopy::default()
+                        .dst_offset(offset as u64)
+                        .size(bytes as u64)],
+                );
+            }
+            commands.transfer_to_host();
+            commands.submit()?;
+            self.device
+                .readbacks
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        sparse
+            .routing_readback
+            .read(offset, bytes_of_f32_mut(&mut sparse.cpu_input))?;
         ensure!(
             sparse.cpu_input.iter().all(|x| x.is_finite()),
             "ordinary GPU expert input is non-finite"
         );
-        self.device
-            .readbacks
-            .fetch_add((routes + input + 4) as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2347,7 +2607,7 @@ impl GpuModel {
 
     fn experts(
         &self,
-        s: &GpuSequence,
+        s: &mut GpuSequence,
         sparse: &mut SparseSequence,
         layer: usize,
         admit: bool,
@@ -2355,32 +2615,29 @@ impl GpuModel {
         let cache = self.cache.as_ref().unwrap();
         let profile = self.sparse_profile.phase(admit);
         let started = self.sparse_profile.start();
-        let names = [
-            format!("blk.{layer}.ffn_gate_exps.weight"),
-            format!("blk.{layer}.ffn_up_exps.weight"),
-            format!("blk.{layer}.ffn_down_exps.weight"),
-        ];
+        let stacks = &self.expert_stacks[layer];
         let slots = self.config.experts_per_token;
         let n = self.config.embedding_length;
         let ff = self.config.expert_feed_forward_length;
-        let mut weights = vec![None; slots * 3];
+        let keys = sparse.selected.iter().flat_map(|&expert| {
+            stacks.iter().map(move |stack| stack.key.expert_range(expert, stack.matrix_bytes))
+        });
+        // The previous fence released its buffers. Reuse their vector and
+        // keep the current selections alive until this submission completes.
+        let mut weights = std::mem::take(&mut sparse.packed_leases);
+        cache.lease_weights(keys, admit, &mut weights)?;
         let mut leases = Vec::new();
         let mut missing = Vec::new();
-        for slot in 0..slots {
-            for (matrix, name) in names.iter().enumerate() {
-                let expert = sparse.selected[slot];
-                let key = self.source.tensor(name)?.expert(expert)?.cache_key();
-                let index = slot * 3 + matrix;
-                if let Some(hit) = cache.cached_weight(key, admit)? {
-                    weights[index] = Some(hit);
+        for (index, weight) in weights.iter().enumerate() {
+            if weight.is_none() {
+                let expert = sparse.selected[index / 3];
+                let name = &stacks[index % 3].name;
+                leases.push(if admit {
+                    self.source.expert_cached(name, expert)?
                 } else {
-                    leases.push(if admit {
-                        self.source.expert_cached(name, expert)?
-                    } else {
-                        self.source.expert_cached_for_prefill(name, expert)?
-                    });
-                    missing.push(index);
-                }
+                    self.source.expert_cached_for_prefill(name, expert)?
+                });
+                missing.push(index);
             }
         }
         let views: Vec<_> = leases.iter().map(|lease| lease.tensor()).collect();
@@ -2391,33 +2648,35 @@ impl GpuModel {
             sparse.dynamic_descriptors_used = false;
         }
         sparse.commands.begin()?;
-        let prepared = cache.prepare_batch_recorded(
-            &views,
-            admit,
-            &sparse.commands,
-            &sparse.weight_staging,
-        )?;
-        for (index, buffer) in missing.into_iter().zip(prepared.weights.iter().cloned()) {
-            weights[index] = buffer;
+        if !missing.is_empty() {
+            let prepared = cache.prepare_batch_recorded(
+                &views,
+                admit,
+                &sparse.commands,
+                &sparse.weight_staging,
+            )?;
+            for (&index, buffer) in missing.iter().zip(&prepared.weights) {
+                weights[index] = buffer.clone();
+            }
+            sparse.pending_upload = Some(prepared);
         }
-        let staged: BTreeMap<TensorKey, Tensor<'_>> =
-            views.iter().map(|view| (view.cache_key(), *view)).collect();
-        sparse.pending_upload = Some(prepared);
         SparseProfile::finish(started, &profile.prepare_ns);
         let started = self.sparse_profile.start();
-        if weights.iter().all(Option::is_some)
-            && names.iter().all(|name| {
-                let shape = &self.shapes[name];
-                (shape.rows * shape.row_bytes) % 4 == 0
-            })
-        {
-            let result = self.packed_experts(s, sparse, layer, &names, &weights);
+        let needs_cpu = weights.iter().any(Option::is_none);
+        let staged_input = std::mem::replace(&mut sparse.recent_cpu_fallback[layer], needs_cpu);
+        if needs_cpu {
+            self.read_expert_input(&mut s.commands, sparse, staged_input)?;
+        }
+        if !needs_cpu && stacks.iter().all(|stack| stack.matrix_bytes % 4 == 0) {
+            let result = self.packed_experts(s, sparse, layer, stacks, &weights);
+            sparse.packed_leases = weights;
             SparseProfile::finish(started, &profile.graph_ns);
             return result;
         }
         sparse.dynamic_descriptors_used = true;
         let mut graph = Vec::with_capacity(slots * 4 + 1);
         let mut cpu_slots = Vec::new();
+        let staged = |index| missing.binary_search(&index).ok().map(|i| views[i]);
         for slot in 0..slots {
             let expert = sparse.selected[slot];
             let triplet = (
@@ -2426,9 +2685,9 @@ impl GpuModel {
                 weights[slot * 3 + 2].take(),
             );
             if let (Some(g), Some(u), Some(d)) = triplet {
-                let gv = self.source.tensor(&names[0])?.expert(expert)?;
-                let uv = self.source.tensor(&names[1])?.expert(expert)?;
-                let dv = self.source.tensor(&names[2])?.expert(expert)?;
+                let gv = self.source.tensor(&stacks[0].name)?.expert(expert)?;
+                let uv = self.source.tensor(&stacks[1].name)?.expert(expert)?;
+                let dv = self.source.tensor(&stacks[2].name)?.expert(expert)?;
                 self.expert_matrix(
                     sparse,
                     &mut graph,
@@ -2489,12 +2748,12 @@ impl GpuModel {
                 let cpu_started = self.sparse_profile.start();
                 // Every routed expert is evaluated even when the device cap
                 // cannot admit a complete packed triplet.
-                for (name, output) in [
-                    (&names[0], &mut sparse.cpu_gate),
-                    (&names[1], &mut sparse.cpu_up),
+                for (matrix, output) in [
+                    (0, &mut sparse.cpu_gate),
+                    (1, &mut sparse.cpu_up),
                 ] {
-                    let key = self.source.tensor(name)?.expert(expert)?.cache_key();
-                    if let Some(view) = staged.get(&key) {
+                    let name = &stacks[matrix].name;
+                    if let Some(view) = staged(slot * 3 + matrix) {
                         view.matvec_into(&sparse.cpu_input, output)?;
                     } else {
                         let lease = if admit {
@@ -2507,14 +2766,13 @@ impl GpuModel {
                 }
                 math::swiglu(&mut sparse.cpu_gate, &sparse.cpu_up)?;
                 let output = &mut sparse.cpu_output[slot * n..(slot + 1) * n];
-                let key = self.source.tensor(&names[2])?.expert(expert)?.cache_key();
-                if let Some(view) = staged.get(&key) {
+                if let Some(view) = staged(slot * 3 + 2) {
                     view.matvec_into(&sparse.cpu_gate, output)?;
                 } else {
                     let lease = if admit {
-                        self.source.expert_cached(&names[2], expert)?
+                        self.source.expert_cached(&stacks[2].name, expert)?
                     } else {
-                        self.source.expert_cached_for_prefill(&names[2], expert)?
+                        self.source.expert_cached_for_prefill(&stacks[2].name, expert)?
                     };
                     lease.tensor().matvec_into(&sparse.cpu_gate, output)?;
                 }
@@ -2565,8 +2823,20 @@ impl GpuModel {
             }
             sparse.commands.transfer_to_compute();
         }
+        sparse.packed_leases = weights;
         SparseProfile::finish(started, &profile.graph_ns);
         Ok(graph.into())
+    }
+
+    fn use_direct_experts(&self) -> bool {
+        let direct = self.device.direct_experts && self.config.experts_per_token <= 8;
+        // Ignored hardware tests can force the packed-address control for
+        // comparisons using the same descriptor-array pipeline.
+        #[cfg(test)]
+        let direct = direct
+            && self.device.diagnostic_pipeline_mode != super::context::DiagnosticPipelineMode::AllArrayPacked
+            && std::env::var("NEXTORA_DIRECT_PACKED_CONTROL").as_deref() != Ok("1");
+        direct
     }
 
     fn packed_experts(
@@ -2574,24 +2844,14 @@ impl GpuModel {
         s: &GpuSequence,
         sparse: &mut SparseSequence,
         layer: usize,
-        names: &[String; 3],
+        stacks: &[ExpertStack; 3],
         weights: &[Option<Arc<Buffer>>],
     ) -> Result<Arc<[GraphOp]>> {
         let slots = self.config.experts_per_token;
         let ff = self.config.expert_feed_forward_length;
         let n = self.config.embedding_length;
-        let direct = self.device.direct_experts && slots <= 8;
-        #[cfg(test)]
-        let direct = direct && self.device.diagnostic_pipeline_mode != super::context::DiagnosticPipelineMode::AllArrayPacked;
-        // Isolate shader compilation from descriptor indirection in an ignored
-        // hardware test; this diagnostic is absent from production builds.
-        #[cfg(test)]
-        let direct = direct && std::env::var("NEXTORA_DIRECT_PACKED_CONTROL").as_deref() != Ok("1");
-        sparse.packed_leases = weights
-            .iter()
-            .map(|buffer| Arc::clone(buffer.as_ref().unwrap()))
-            .collect();
-        if !direct {
+        let direct = sparse.packed_weights.is_none();
+        if let Some(packed_weights) = &sparse.packed_weights {
             // New cache entries were copied earlier in this command buffer. Make
             // those writes available as transfer sources for the contiguous packs.
             unsafe {
@@ -2606,14 +2866,13 @@ impl GpuModel {
                     &[],
                     &[],
                 );
-                for (matrix, name) in names.iter().enumerate() {
-                    let shape = &self.shapes[name];
-                    let bytes = shape.rows * shape.row_bytes;
+                for (matrix, stack) in stacks.iter().enumerate() {
+                    let bytes = stack.matrix_bytes;
                     for slot in 0..slots {
                         self.device.raw.cmd_copy_buffer(
                             sparse.commands.raw,
                             weights[slot * 3 + matrix].as_ref().unwrap().raw,
-                            sparse.packed_weights[matrix].raw,
+                            packed_weights[matrix].raw,
                             &[vk::BufferCopy {
                                 src_offset: 0,
                                 dst_offset: (slot * bytes) as u64,
@@ -2627,13 +2886,7 @@ impl GpuModel {
             }
             sparse.commands.transfer_to_compute();
         } else {
-            let bytes: usize = names
-                .iter()
-                .map(|name| {
-                    let shape = &self.shapes[name];
-                    shape.rows * shape.row_bytes * slots
-                })
-                .sum();
+            let bytes: usize = stacks.iter().map(|stack| stack.matrix_bytes * slots).sum();
             self.direct_layers.fetch_add(1, Ordering::Relaxed);
             self.direct_source_bytes
                 .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -2658,7 +2911,7 @@ impl GpuModel {
         };
         let mut graph = Vec::with_capacity(if self.device.fast_math { 7 } else { 5 });
         for matrix in 0..2 {
-            let shape = &self.shapes[&names[matrix]];
+            let shape = &stacks[matrix].shape;
             let mut groups = commands.groups(shape.rows)?;
             groups[2] = slots;
             let quant = sparse
@@ -2688,11 +2941,7 @@ impl GpuModel {
                     .flags(1 | if quant.is_some() { 32 } else { 0 } | if direct { 512 } else { 0 }),
                 bindings(
                     &sparse.dummy,
-                    if direct {
-                        &sparse.dummy
-                    } else {
-                        &sparse.packed_weights[matrix]
-                    },
+                    sparse.packed_weights.as_ref().map_or(&sparse.dummy, |w| &w[matrix]),
                     &sparse.input,
                     quant.map(|q| &q.packed).unwrap_or(&sparse.dummy),
                     if matrix == 0 {
@@ -2726,7 +2975,7 @@ impl GpuModel {
             groups,
             Dynamic::Fixed,
         )?;
-        let shape = &self.shapes[&names[2]];
+        let shape = &stacks[2].shape;
         let quant = sparse
             .quant
             .as_ref()
@@ -2757,11 +3006,7 @@ impl GpuModel {
                 .flags(3 | if quant.is_some() { 32 } else { 0 } | if direct { 512 } else { 0 }),
             bindings(
                 &sparse.dummy,
-                if direct {
-                    &sparse.dummy
-                } else {
-                    &sparse.packed_weights[2]
-                },
+                sparse.packed_weights.as_ref().map_or(&sparse.dummy, |w| &w[2]),
                 &sparse.gate,
                 quant.map(|q| &q.packed).unwrap_or(&sparse.dummy),
                 &sparse.output,
@@ -2807,21 +3052,24 @@ impl GpuModel {
         weights: &[Option<Arc<Buffer>>],
         slots: usize,
     ) -> Result<()> {
-        let matrices: Vec<_> = graph
+        let mut matrices = graph
             .iter()
             .filter(|op| op.operation.push.0[0] == 0)
-            .collect();
+            .map(|op| op.operation.set);
+        let sets = [
+            matrices.next().context("missing direct gate projection")?,
+            matrices.next().context("missing direct up projection")?,
+            matrices.next().context("missing direct down projection")?,
+        ];
         ensure!(
-            matrices.len() == 3,
-            "direct expert graph requires gate/up/down matrices"
+            matrices.next().is_none(),
+            "unexpected extra direct expert projection"
         );
-        for (matrix, op) in matrices.into_iter().enumerate() {
-            let sources: Vec<_> = (0..slots)
-                .map(|slot| Arc::clone(weights[slot * 3 + matrix].as_ref().unwrap()))
-                .collect();
-            commands.update_weight_slots(op.operation.set, &sources)?;
-        }
-        Ok(())
+        commands.update_weight_arrays(sets, slots, |matrix, slot| {
+            weights[slot * 3 + matrix]
+                .as_deref()
+                .expect("all direct weights were admitted")
+        })
     }
 
     fn copy_output(&self, commands: &Commands, s: &GpuSequence, last: bool) {
@@ -2865,11 +3113,26 @@ impl GpuModel {
         commands.transfer_to_host();
     }
 
-    fn submit_sparse_layer(&self, commands: &mut Commands, poll: bool) -> Result<()> {
-        if !poll || self.routing_poll_budget.is_zero() {
+    fn submit_sparse_layer(
+        &self, commands: &mut Commands, decode: bool, position: usize, route: Option<&mut RoutePoll>,
+    ) -> Result<()> {
+        let Some(route) = route.filter(|_| decode && !self.routing_poll_budget.is_zero()) else {
+            return commands.submit();
+        };
+        let adaptive = position >= 2048;
+        if adaptive && !self.long_routing_poll {
+            return commands.submit();
+        }
+        if adaptive && !route.should_sample() {
+            self.long_poll_skips.fetch_add(1, Ordering::Relaxed);
             return commands.submit();
         }
         let (signaled, elapsed) = commands.submit_routing(self.routing_poll_budget)?;
+        if adaptive {
+            route.observe(signaled);
+            let counter = if signaled { &self.long_poll_hits } else { &self.long_poll_misses };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         let counter = if signaled { &self.routing_poll_hits } else { &self.routing_poll_misses };
         counter.fetch_add(1, Ordering::Relaxed);
         self.routing_poll_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -2886,7 +3149,6 @@ impl GpuModel {
             for (index, &token) in tokens.iter().enumerate() {
                 let token_started = self.sparse_profile.start();
                 let mut stage_started = self.sparse_profile.start();
-                self.ensure_capacity(s, s.position + 1)?;
                 self.prepare_rope_tables(s, 1)?;
                 let final_token = index + 1 == tokens.len();
                 let first = *sparse
@@ -2902,17 +3164,17 @@ impl GpuModel {
                 self.record_rope_upload(&s.commands, s, 1);
                 s.commands.transfer_to_compute();
                 Self::record_range(&s.commands, &s.forward[..=first], token, s.position);
-                self.copy_routing(&s.commands, s, &sparse);
+                self.copy_routing(&s.commands, s, &sparse, self.banks.layers());
                 SparseProfile::finish(stage_started, &profile.record_ns);
                 stage_started = self.sparse_profile.start();
-                let poll = tokens.len() == 1 && s.position < 2048;
-                self.submit_sparse_layer(&mut s.commands, poll)?;
+                let decode = tokens.len() == 1;
+                self.submit_sparse_layer(&mut s.commands, decode, s.position, sparse.route_poll.first_mut())?;
                 SparseProfile::finish(stage_started, &profile.submit_ns);
                 stage_started = self.sparse_profile.start();
                 self.read_routing(&mut sparse)?;
                 SparseProfile::finish(stage_started, &profile.routing_ns);
                 for layer in 0..sparse.routes.len() {
-                    let graph = self.experts(s, &mut sparse, layer, tokens.len() == 1)?;
+                    let graph = self.experts(s, &mut sparse, self.banks.layers() + layer, tokens.len() == 1)?;
                     stage_started = self.sparse_profile.start();
                     Self::record_range(&sparse.commands, &graph, token, s.position);
                     let end = sparse
@@ -2923,7 +3185,7 @@ impl GpuModel {
                     let begin = sparse.routes[layer] + 1;
                     Self::record_range(&sparse.commands, &s.forward[begin..end], token, s.position);
                     if layer + 1 < sparse.routes.len() {
-                        self.copy_routing(&sparse.commands, s, &sparse);
+                        self.copy_routing(&sparse.commands, s, &sparse, self.banks.layers() + layer + 1);
                     } else {
                         if final_token {
                             Self::record_range(&sparse.commands, &s.project, token, s.position);
@@ -2934,7 +3196,7 @@ impl GpuModel {
                     stage_started = self.sparse_profile.start();
                     // The last layer performs the vocabulary projection and
                     // returns logits to the host, so use its regular wait.
-                    self.submit_sparse_layer(&mut sparse.commands, poll && layer + 1 < sparse.routes.len())?;
+                    self.submit_sparse_layer(&mut sparse.commands, decode, s.position, sparse.route_poll.get_mut(layer + 1))?;
                     SparseProfile::finish(stage_started, &profile.submit_ns);
                     stage_started = self.sparse_profile.start();
                     drop(graph);
@@ -2993,7 +3255,9 @@ impl GpuModel {
         tokens: &[u32],
         last: bool,
         out: &mut Step,
+        bank_profile: Option<&SparsePhaseProfile>,
     ) -> Result<()> {
+        let started = bank_profile.map(|_| std::time::Instant::now());
         self.prepare_rope_tables(s, tokens.len())?;
         s.commands.begin()?;
         unsafe {
@@ -3004,81 +3268,24 @@ impl GpuModel {
         self.record_rope_upload(&s.commands, s, tokens.len());
         s.commands.transfer_to_compute();
         for (offset, &token) in tokens.iter().enumerate() {
-            let position = s.position + offset;
-            for op in &s.forward {
-                let mut push = op.operation.push.clone();
-                let mut groups = op.operation.groups;
-                match op.dynamic {
-                    Dynamic::Fixed | Dynamic::Experts => {}
-                    Dynamic::Embedding => push.0[2] = token,
-                    Dynamic::Rope => {
-                        push.0[3] = position as u32;
-                        if push.0[15] & 256 != 0 {
-                            push.0[10] = (offset * self.config.head_dim) as u32;
-                        }
-                    }
-                    Dynamic::Store => push.0[2] = position as u32,
-                    Dynamic::Scores => {
-                        push.0[1] = (position + 1) as u32;
-                        groups[0] = (position + 1) as u32;
-                    }
-                    Dynamic::Attention => push.0[1] = (position + 1) as u32,
-                    Dynamic::CompactScores => {
-                        push.0[1] = (position + 1) as u32;
-                        groups[0] = (position + 1).div_ceil(1024) as u32;
-                    }
-                    Dynamic::CompactAttention => push.0[1] = (position + 1).div_ceil(1024) as u32,
-                }
-                s.commands.record(&op.operation, &push, groups);
-            }
-        }
-        if last {
-            for op in &s.project {
-                s.commands
-                    .record(&op.operation, &op.operation.push, op.operation.groups);
-            }
-        }
-        s.commands.compute_to_transfer();
-        let logits_bytes = float_bytes(s.vocabulary)?;
-        let hidden_bytes = float_bytes(s.embedding)?;
-        if last {
-            unsafe {
-                self.device.raw.cmd_copy_buffer(
-                    s.commands.raw,
-                    s.logits.raw,
-                    s.readback.raw,
-                    &[vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
-                        size: logits_bytes as u64,
-                    }],
-                );
-                self.device.raw.cmd_copy_buffer(
-                    s.commands.raw,
-                    s.hidden.raw,
-                    s.readback.raw,
-                    &[vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: logits_bytes as u64,
-                        size: hidden_bytes as u64,
-                    }],
-                );
-            }
-        }
-        unsafe {
-            self.device.raw.cmd_copy_buffer(
-                s.commands.raw,
-                s.status.raw,
-                s.readback.raw,
-                &[vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: (logits_bytes + hidden_bytes) as u64,
-                    size: 4,
-                }],
+            Self::record_range_with_rope(
+                &s.commands, &s.forward, token, s.position + offset, offset * self.config.head_dim,
             );
         }
-        s.commands.transfer_to_host();
+        if last {
+            Self::record_range(&s.commands, &s.project, 0, 0);
+        }
+        let logits_bytes = float_bytes(s.vocabulary)?;
+        let hidden_bytes = float_bytes(s.embedding)?;
+        self.copy_output(&s.commands, s, last);
+        if let Some(profile) = bank_profile {
+            SparseProfile::finish(started, &profile.record_ns);
+        }
+        let submit_started = bank_profile.map(|_| std::time::Instant::now());
         s.commands.submit()?;
+        if let Some(profile) = bank_profile {
+            SparseProfile::finish(submit_started, &profile.submit_ns);
+        }
         let mut status = [0u8; 4];
         s.readback.read(logits_bytes + hidden_bytes, &mut status)?;
         ensure!(
@@ -3104,6 +3311,10 @@ impl GpuModel {
                 "independent Vulkan output is non-finite"
             );
         }
+        if let Some(profile) = bank_profile {
+            SparseProfile::finish(started, &profile.total_ns);
+            profile.tokens.fetch_add(tokens.len() as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -3112,6 +3323,26 @@ impl GpuModel {
 mod memory_tests {
     use super::*;
     use crate::quant::QuantType;
+
+    #[test]
+    fn long_route_poll_retries_backs_off_and_recovers() {
+        let mut route = RoutePoll::default();
+        let mut neighboring_layer = RoutePoll::default();
+        for skipped in [0, 1, 3, 7, 15, 31, 31] {
+            assert!(route.should_sample());
+            route.observe(false);
+            for _ in 0..skipped {
+                assert!(!route.should_sample());
+                assert!(neighboring_layer.should_sample());
+                neighboring_layer.observe(true);
+            }
+        }
+        assert!(route.should_sample());
+        route.observe(true);
+        assert!(route.should_sample());
+        route.observe(false);
+        assert!(route.should_sample(), "first miss is retried after recovery");
+    }
 
     fn tensor(dims: Vec<u64>, byte_len: usize) -> TensorInfo {
         TensorInfo {
@@ -3187,9 +3418,17 @@ mod memory_tests {
         let mut gs = gpu.new_sequence().unwrap();
         assert_eq!(gs.kv_capacity, 256);
         let tokens: Vec<u32> = (0..257).map(|i| [2, 19, 77, 5][i % 4]).collect();
-        let expected = cpu.prefill(&mut cs, &tokens).unwrap();
-        let actual = gpu.prefill(&mut gs, &tokens).unwrap();
+        // Match the server, where disconnect checks split a known prompt.
+        let mut actual = Step::default();
+        let expected = cpu.prefill(&mut cs, &tokens[..2]).unwrap();
+        gpu.prefill_chunk_into(&mut gs, &tokens[..2], tokens.len(), &mut actual).unwrap();
         assert_eq!(gs.kv_capacity, 512);
+        assert_eq!(gs.position, 2);
+        compare(&actual.logits, &expected.logits);
+        let expected = cpu.prefill(&mut cs, &tokens[2..]).unwrap();
+        gpu.prefill_chunk_into(&mut gs, &tokens[2..], tokens.len(), &mut actual).unwrap();
+        assert_eq!(gpu.kv_growths.load(Ordering::Relaxed), 1);
+        assert_eq!(gpu.kv_migration_bytes.load(Ordering::Relaxed), 0);
         compare(&actual.logits, &expected.logits);
         compare(&actual.hidden, &expected.hidden);
         for layer in 0..cpu.config().block_count {
@@ -3230,8 +3469,13 @@ mod memory_tests {
         let mut cs = cpu.new_sequence();
         let mut gs = gpu.new_sequence().unwrap();
         let c = cpu.step(&mut cs, 2).unwrap();
+        let start_readback = gpu.device.readbacks.load(Ordering::Relaxed);
         let g = gpu.step(&mut gs, 2).unwrap();
         compare(&g.logits, &c.logits);
+        let output_bytes = 4 * (g.logits.len() + g.hidden.len() + 1);
+        let routing_bytes = gpu.config.block_count * (8 * gpu.config.experts_per_token + 4);
+        assert_eq!(gpu.device.readbacks.load(Ordering::Relaxed) - start_readback,
+            (output_bytes + routing_bytes) as u64);
         let cached = gpu.cache.as_ref().unwrap().stats()["cached_packed_weight_bytes"]
             .as_u64()
             .unwrap();
@@ -3250,6 +3494,7 @@ mod memory_tests {
                 > 0
         );
         let before = gpu.cpu_experts.load(Ordering::Relaxed);
+        let start_submissions = gpu.device.submissions.load(Ordering::Relaxed);
         for token in [19, 77, 5] {
             let c = cpu.step(&mut cs, token).unwrap();
             let g = gpu.step(&mut gs, token).unwrap();
@@ -3260,6 +3505,10 @@ mod memory_tests {
             gpu.cpu_experts.load(Ordering::Relaxed) - before,
             (3 * gpu.config.block_count * gpu.config.experts_per_token) as u64
         );
+        // Only the first pressure token needs a separate activation read
+        // per layer. Later fallbacks share the ordinary routing submission.
+        assert_eq!(gpu.device.submissions.load(Ordering::Relaxed) - start_submissions,
+            (3 * (gpu.config.block_count + 1) + gpu.config.block_count) as u64);
         assert!(gpu.device.reserved() <= gpu.device.budget);
         assert_eq!(gpu.memory_stats()["selected_experts_omitted"], 0);
         drop(pressure);
@@ -3444,6 +3693,9 @@ mod memory_tests {
         let _ = std::fs::remove_file(path);
     }
     fn wide_q8_fixture() -> (std::path::PathBuf, Arc<Gguf>) {
+        wide_q8_fixture_layers(1)
+    }
+    fn wide_q8_fixture_layers(layers: u32) -> (std::path::PathBuf, Arc<Gguf>) {
         use crate::gguf::Value as V;
         fn string(s: &str, out: &mut Vec<u8>) {
             out.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -3474,6 +3726,7 @@ mod memory_tests {
         }
         let mut meta = sparse_fixture(512).meta.clone();
         for (suffix, n) in [
+            ("block_count", layers),
             ("embedding_length", 256),
             ("feed_forward_length", 256),
             ("attention.head_count", 4),
@@ -3573,6 +3826,18 @@ mod memory_tests {
             14,
             11,
         );
+        let first_layer: Vec<_> = tensors.iter().filter(|t| t.0.starts_with("blk.0.")).cloned().collect();
+        for layer in 1..layers {
+            for (name, dims, ty, data) in &first_layer {
+                let mut weights = data.clone();
+                if dims.len() == 3 {
+                    let expert_bytes = weights.len() / dims[2];
+                    weights.rotate_left((layer as usize % dims[2]) * expert_bytes);
+                }
+                tensors.push((name.replacen("blk.0.", &format!("blk.{layer}."), 1),
+                    dims.clone(), *ty, weights));
+            }
+        }
         let mut raw = b"GGUF".to_vec();
         raw.extend_from_slice(&3u32.to_le_bytes());
         raw.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
@@ -3634,6 +3899,93 @@ mod memory_tests {
             }
             tensor.matvec_into(&quantized, output)
         }
+    }
+
+    #[test]
+    #[ignore = "requires explicit Vulkan execution"]
+    fn software_vulkan_batched_kv_growth_preserves_every_layer() {
+        assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+        let (path, source) = wide_q8_fixture_layers(4);
+        let model = GpuModel::load_impl(
+            source,
+            512,
+            DeviceOptions {
+                allow_software: true,
+                memory_budget_bytes: 32 * 1024 * 1024,
+                ..Default::default()
+            },
+            &|_, _, _, _, _| {},
+            ExpertBanks::default(),
+            None,
+        )
+        .unwrap();
+        let mut baseline = model.new_sequence().unwrap();
+        let mut grown = model.new_sequence().unwrap();
+        for seq in [&mut baseline, &mut grown] {
+            model.prefill(seq, &[2, 19]).unwrap();
+        }
+        model.ensure_capacity(&mut grown, 300).unwrap();
+        assert_eq!(grown.kv_capacity, 512);
+        assert_eq!(model.kv_migration_submissions.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            model.kv_migration_bytes.load(Ordering::Relaxed),
+            model.kv_plan.bytes_per_token * 2
+        );
+        let expected = model.step(&mut baseline, 77).unwrap();
+        let actual = model.step(&mut grown, 77).unwrap();
+        assert_eq!(actual.logits, expected.logits);
+        assert_eq!(actual.hidden, expected.hidden);
+        for layer in 0..4 {
+            assert_eq!(
+                grown.read_kv(layer).unwrap(),
+                baseline.read_kv(layer).unwrap()
+            );
+        }
+        drop((grown, baseline, model));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore = "requires explicit Vulkan integer-dot execution"]
+    fn software_vulkan_device_routed_expert_banks_match_sparse() {
+        assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+        let (path, source) = wide_q8_fixture_layers(2);
+        let options = DeviceOptions {
+            allow_software: true,
+            fast_math: true,
+            direct_experts: Some(true),
+            memory_budget_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        let load = |gpu, ram| GpuModel::load_impl(Arc::clone(&source), 512,
+            options.clone(), &|_, _, _, _, _| {}, ExpertBanks { gpu, ram, ..Default::default() }, None).unwrap();
+        let baseline = load(0, 0);
+        let mut reference = baseline.new_sequence().unwrap();
+        let prefix = [2, 19, 77];
+        let expected_prefix = baseline.prefill(&mut reference, &prefix).unwrap();
+        let expected_step = baseline.step(&mut reference, 31).unwrap();
+        let ref_kv: Vec<_> = (0..2).map(|layer| reference.read_kv(layer).unwrap()).collect();
+        for (gpu_layers, ram_layers) in [(1, 0), (1, 1), (0, 2)] {
+            let model = load(gpu_layers, ram_layers);
+            assert_eq!((model.banks.gpu, model.banks.ram), (gpu_layers, ram_layers));
+            let mut sequence = model.new_sequence().unwrap();
+            let prefill = model.prefill(&mut sequence, &prefix).unwrap();
+            assert_eq!(prefill.logits, expected_prefix.logits);
+            let before = model.device.submissions.load(Ordering::Relaxed);
+            let step = model.step(&mut sequence, 31).unwrap();
+            let submits = model.device.submissions.load(Ordering::Relaxed) - before;
+            assert_eq!(submits, (3 - gpu_layers - ram_layers) as u64);
+            assert_eq!(step.logits, expected_step.logits);
+            assert_eq!(step.hidden, expected_step.hidden);
+            for (layer, expected) in ref_kv.iter().enumerate() {
+                assert_eq!(&sequence.read_kv(layer).unwrap(), expected);
+            }
+            assert_eq!(model.bank_layer_steps.load(Ordering::Relaxed), (gpu_layers + ram_layers) as u64 * 4);
+        }
+        drop(reference);
+        drop(baseline);
+        drop(source);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -3715,6 +4067,35 @@ mod memory_tests {
         let _ = std::fs::remove_file(path);
     }
     #[test]
+    fn long_kv_growth_bounds_speculation_and_migration_peak() {
+        let bytes_per_token = 48 * 2 * 4 * 128 * 4;
+        let mut capacity = 256;
+        let context = 40960;
+        while capacity < 16385 {
+            capacity = crate::memory::next_kv_capacity(capacity, bytes_per_token, context);
+        }
+        assert_eq!(capacity, 20224);
+        assert!(u64::from(32768 - capacity as u32) * bytes_per_token > 2 * 1024 * 1024 * 1024);
+
+        for (old, new) in [(256, 512), (256, 4096), (16128, 20224), (40800, 40960)] {
+            let total = 96;
+            let mut done = 0;
+            let mut batches = 0;
+            while done < total {
+                let count = KvMemoryPlan::migration_buffers(old, new, total - done);
+                assert!((1..=total - done).contains(&count));
+                // Old buffers stay live until the batch fence completes.
+                assert!((done + count) * new + (total - done) * old <= total * new + old);
+                done += count;
+                batches += 1;
+            }
+            if new >= 2 * old {
+                assert!(batches <= 8);
+            }
+        }
+    }
+
+    #[test]
     fn compact_512k_memory_plan_includes_scales_and_growth_overlap() {
         let model = Model::load(sparse_fixture(524288), 524288).unwrap();
         let mut config = model.config().clone();
@@ -3728,7 +4109,7 @@ mod memory_tests {
         assert_eq!(row, 272);
         let plan = KvMemoryPlan::new(&config, row, true).unwrap();
         assert_eq!(plan.full_payload, 13_690_208_256);
-        assert_eq!(plan.growth_overlap, 142_606_336);
+        assert_eq!(plan.growth_overlap, 130_490_368);
         assert_eq!(plan.attention_scratch, 8_519_680);
         let fixed = 1024 * 1024 * 1024;
         let exact = plan.minimum_peak(fixed).unwrap();
@@ -3819,6 +4200,8 @@ mod memory_tests {
         gpu.step(&mut sequence, 8).unwrap();
         assert_eq!(sequence.kv_capacity, 512);
         assert_eq!(sequence.position, 257);
+        assert_eq!(gpu.kv_migration_bytes.load(Ordering::Relaxed),
+            (bytes * 2 * gpu.config.block_count) as u64);
         for (layer, (key_prefix, value_prefix)) in prefixes.into_iter().enumerate() {
             let key = Arc::clone(&sequence.keys[layer]);
             let value = Arc::clone(&sequence.values[layer]);

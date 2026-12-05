@@ -1051,16 +1051,11 @@ fn generate(
         if disconnected(stream) {
             return Ok(());
         }
-        match loaded.model.prefill(state, chunk) {
-            Ok(o) => {
-                *output = o;
-                lease.history.extend_from_slice(chunk);
-            }
-            Err(e) => {
-                lease.cacheable = false;
-                return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
-            }
+        if let Err(e) = loaded.model.prefill_chunk_into(state, chunk, prompt.len(), output) {
+            lease.cacheable = false;
+            return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
         }
+        lease.history.extend_from_slice(chunk);
     }
     let prefill = start.elapsed();
     insight_trace.prefill_finished(prefill);
@@ -1079,7 +1074,9 @@ fn generate(
         if let Some(route) = routing { first["routing"] = route.clone(); }
         sse(stream, &first)?;
     }
-    let mut sampler = Sampler::new(request.seed, prompt);
+    // A greedy chat never consults prompt frequencies. Avoid rebuilding a
+    // histogram of a potentially very large cached coding prompt.
+    let mut sampler = (!request.is_plain_greedy()).then(|| Sampler::new(request.seed, prompt));
     let mut tokens = Vec::with_capacity(request.max_tokens);
     let mut text = String::new();
     let mut finish = "length";
@@ -1093,7 +1090,10 @@ fn generate(
             if disconnected(stream) {
                 return Ok(());
             }
-            let token = sampler.sample(&output.logits, request)?;
+            let token = match &mut sampler {
+                Some(sampler) => sampler.sample(&output.logits, request)?,
+                None => crate::runtime::greedy(&output.logits)?,
+            };
             if loaded.model.tokenizer.is_eos(token) {
                 finish = "stop";
                 break;

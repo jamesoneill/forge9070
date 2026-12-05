@@ -35,6 +35,7 @@ pub mod quant;
 pub mod quality;
 pub mod qwen38;
 pub mod qwen35;
+pub(crate) mod prism;
 pub mod rope;
 pub mod runtime;
 pub mod routing;
@@ -127,6 +128,8 @@ pub fn capabilities() -> serde_json::Value {
         "qwen_vulkan_budget_policy": "retain_every_selected_expert; explicit_counted_CPU_expert_execution_if_device_working_set_cannot_fit",
         "hardware_performance_claim": "none"
     });
+    capabilities["experimental_prism_vulkan_build"] = cfg!(feature = "prism-vulkan").into();
+    capabilities["experimental_prism_build"] = cfg!(feature = "experimental-prism").into();
     capabilities["experimental_minicpm5"] = serde_json::json!({"compiled":cfg!(feature="experimental-minicpm5"),"architecture":"minicpm5_moe","pretrained_model_parity_verified":false});
     capabilities["olmicro"] = serde_json::json!({"architecture":"olmicro","schema_version":1,"backends":["cpu"],"positional_encoding":"none","instruction_tuned":false,"chat":false,"raw_completion":true,"physical_gpu_performance_verified":false});
     capabilities["experimental_sparse_attention"] = serde_json::json!({"compiled":cfg!(feature="experimental-sparse-attention"),"architecture":"qwen4exp","opt_in":"NEXTORA_SPARSE_FLASH_ATTENTION=1","selection":"existing_QSA_cells","physical_gpu_performance_verified":false});

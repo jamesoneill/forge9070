@@ -7,8 +7,9 @@ use ash::vk;
 #[test]
 #[ignore = "requires the hardware-validated RX 9070 XT Windows Vulkan driver"]
 fn initialized_attention_matches_original_bits() {
-    let lengths = [127, 128, 129, 255, 256, 513, 1024, 2048, 2051, 4096, 4099];
-    compare_attention(4112, &lengths, 96);
+    let lengths = [127, 128, 129, 255, 256, 513, 1024, 2047, 2048,
+        2051, 4095, 4096, 4099, 4160, 8192, 8193];
+    compare_attention(8208, &lengths, 96);
 }
 
 #[test]
@@ -119,5 +120,8 @@ fn compare_attention(stride: usize, lengths: &[usize], budget_mib: usize) {
         }
         let selected_lengths = lengths.iter().filter(|&&n| n >= 128).count();
         assert_eq!(device.stats()[counter], selected_lengths);
+        let grouped_lengths = lengths.iter().filter(|&&n| (2048..=40_960).contains(&n)).count();
+        let subgroup_counter = if op_code == 4 { "grouped_score_dispatches" } else { "unrolled_value_dispatches" };
+        assert_eq!(device.stats()[subgroup_counter], grouped_lengths);
     }
 }

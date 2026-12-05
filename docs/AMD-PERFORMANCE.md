@@ -169,6 +169,95 @@ decode took 4.10 seconds. The GPU completed every selected expert with zero
 CPU fallbacks. A separate 128-step forced trajectory with a 644-token prefix
 matched all 19,447,808 Packed reference logits bit-for-bit.
 
+## Decode after a 4,096-token coding prompt
+
+On the Windows RX 9070 XT, the native engine now reuses each cached key across
+eight query heads. A workgroup scores 16 token positions. The weighted-value
+kernel reads 32 positions ahead and accumulates them in the original order.
+Both changes preserve the tested floating-point reduction order. Selection
+uses the occupied prefix length. It requires the validated driver and subgroup,
+Direct with Q8 activations, GPU F32 KV, and 32 query heads with four KV heads
+of width 128. The new kernels cover 2,048 through 40,960 occupied positions.
+Other supported contexts and devices retain their existing attention path.
+
+A 24 November 2026 comparison used the same Qwen3-30B-A3B Q4_K_M checkpoint,
+40,960-token window, 4,096-token source-code prefix, and 64 greedy decode
+steps for every arm. Four interleaved, warmed samples gave these rates.
+
+| Native attention | Median tok/s | Range |
+| --- | ---: | ---: |
+| Previous production kernels | 17.20 | 17.10–17.30 |
+| Grouped query scores | 17.62 | 17.56–17.65 |
+| Weighted values with unrolled reads | 21.70 | 21.64–21.79 |
+| Both | **22.46** | 22.31–22.62 |
+
+The combined change saved 13.62 ms per generated token. Rebuilding the prefix
+with the candidate produced identical keys and values across all 48 layers.
+All 9,875,840 F32 logits matched bit-for-bit at the final prompt position and
+the next 64 steps. Timed native decodes performed zero weight uploads and CPU
+expert fallbacks. The score and weighted-value dispatches at 4K dropped from
+48.76 to 14.38 µs and from 159.68 to 101.30 µs respectively in isolated
+GPU timestamp tests. Those dispatch timings exclude other layers and host
+synchronization. [Sample timings, checksums and reproduction instructions](validation/radeon-attention-4k-2026-11-24.json).
+
+The stock Nextora release CLI independently reprocessed the full coding prompt
+on every pass. After one warmup, the two measured runs decoded at 19.32 and
+24.12 tok/s. Prefill measured 25.42 and 30.70 tok/s. Both continuations
+matched the crossover checksum. The warmed crossover issued 49 queue submissions per token. The CLI
+issued 3,184 over 64 steps when growing the sequence past 4,096.
+Time spent submitting and waiting for GPU work averaged 39.94 and 35.36 ms
+per token respectively. Command recording averaged 10.76 and 5.03 ms. The
+submission timing includes the GPU computation itself.
+
+Strata ran before and immediately after the native crossover on the same card.
+Both engines tokenized the same bytes to identical IDs and evaluated 64 real
+decode steps after each complete prefill. Strata used FP16 KV, on-device
+greedy selection, no speculative tokens and no omitted experts. The two
+opening samples measured 106.34 and 117.62 tok/s. The two closing samples
+measured 122.74 and 122.80 tok/s. Native used F32 KV and returned full logits.
+The 22.46 tok/s native crossover takes 44.53 ms/token, leaving 27.86 ms/token
+to remove for 60 tok/s. Grouping native routing submissions and measuring
+on-device greedy selection would isolate how much of that gap can be
+recovered from synchronization and readback.
+
+A separate run used 40,896 real input tokens with room for 64 generated
+tokens. Strata processed the prompt in 593.26 s and generated all 64 at
+54.51 tok/s. Native successfully allocated and touched the complete GPU
+cache. The native run stopped at the requested 40 tok/s cutoff after
+20,992 input tokens had finished. Its last 512-token prefill block ran at
+3.13 tok/s. Full-window native decode remains unmeasured.
+[Stock CLI, Strata and partial full-window results](validation/radeon-full-window-2026-11-24.json).
+
+For this 48-layer checkpoint, a 40,960-token window stores 7.5 GiB of F32
+keys and values. FP16 halves the payload to 3.75 GiB. Nextora's compact
+`q4_64` layout needs 1,069,547,520 bytes (1,020 MiB) for the same number
+of tokens. That figure follows from 272 bytes per 512-component row,
+48 layers and separate key and value buffers. The benchmark above uses the
+F32 path. A compact cache changes the represented activations and has its
+own attention kernels, so it needs a separate quality and performance test.
+
+## Dense Qwen3.8-27B comparison
+
+The local DavidAU LOW-MTP IQ4_XS GGUF is 14.26 GiB and declares 262,144
+tokens. Nextora inspected its `qwen35` architecture and ran its 64 main
+layers with host attention and recurrent state, and Vulkan projection
+offload. The file includes one MTP layer. The native dense path validates
+that layer and generates one token per forward pass.
+
+On the same Windows RX 9070 XT, a four-token coding prompt and 16 greedy
+decode steps measured 3.61 tok/s after one warmup with a 4,096-token window.
+All 497 projected matrices fit in the GPU cache. The run recorded zero
+weight evictions and zero CPU projection fallbacks. Every GPU projection
+uses a synchronous submission and readback.
+
+After the previous model exited, the Windows host reported about 34.4 GiB
+available. With one active slot, the dense model passed the memory planner
+at 65,536 tokens. The plan reserves 14.25 GiB for dense pages and 16.51 GiB
+for sequence state at that depth. The 131,072- and 262,144-token plans
+exceeded available RAM. The declared maximum would require 78.75 GiB for
+pages and state under the present F32 reserve policy. The measured speed
+above covers the short occupied prompt. [Benchmark and memory plans](validation/radeon-dense-27b-2026-11-24.json). [Publisher's GGUF](https://huggingface.co/DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF/blob/main/Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-LOW-MTP-IQ4_XS.gguf).
+
 ## What AMD memory features mean here
 
 Smart Access Memory/Resizable BAR expands CPU access to VRAM; it does not combine

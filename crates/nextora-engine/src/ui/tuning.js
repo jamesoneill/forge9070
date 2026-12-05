@@ -78,7 +78,9 @@ function createNextoraTuning(state, api, onComplete) {
       const row = document.createElement('tr');
       const setting = document.createElement('th');
       setting.scope = 'row';
-      setting.textContent = [candidate.backend, candidate.settings?.direct_experts === true ? (candidate.settings?.fast_math ? 'Direct · Q8 activation kernels' : 'Direct · experimental setup') : candidate.settings?.direct_experts === false ? 'packed expert copies' : '', `${candidate.threads} CPU workers`, candidate.backend === 'vulkan' ? candidate.settings?.kv_placement === 'ram' ? 'context in RAM' : 'context in graphics memory' : ''].filter(Boolean).join(' · ');
+      const bankLayers = candidate.settings?.gpu_expert_bank_layers;
+      const banks = bankLayers == null ? '' : bankLayers === 0 ? 'no GPU expert banks' : `${bankLayers} GPU expert bank layers`;
+      setting.textContent = [candidate.backend, candidate.settings?.direct_experts === true ? (candidate.settings?.fast_math ? 'Direct · Q8 activation kernels' : 'Direct · experimental setup') : candidate.settings?.direct_experts === false ? 'packed expert copies' : '', banks, `${candidate.threads} CPU workers`, candidate.backend === 'vulkan' ? candidate.settings?.kv_placement === 'ram' ? 'context in RAM' : 'context in graphics memory' : ''].filter(Boolean).join(' · ');
       const generation = document.createElement('td');
       generation.textContent = rate(candidate.decode_tps);
       const prompt = document.createElement('td');

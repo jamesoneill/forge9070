@@ -44,6 +44,9 @@ pub struct BackendArgs {
     /// Direct cached expert buffers: omitted selects policy, false keeps packed copies.
     #[arg(long, action = clap::ArgAction::Set)]
     pub direct_experts: Option<bool>,
+    /// Maximum ordinary Qwen3 MoE expert layers to keep resident in GPU memory.
+    #[arg(long)]
+    pub gpu_expert_bank_layers: Option<usize>,
     /// Context-cache storage; q4_64 retains all tokens with quantized K/V values.
     #[arg(long, value_enum, default_value = "f32")]
     pub kv_precision: KvPrecision,
@@ -85,6 +88,7 @@ impl BackendArgs {
             "fast math requires the Vulkan backend"
         );
         ensure!(self.direct_experts != Some(true) || matches!(backend, Backend::Auto | Backend::Vulkan), "direct expert access requires the Vulkan backend");
+        ensure!(self.gpu_expert_bank_layers.unwrap_or(0) == 0 || matches!(backend, Backend::Auto | Backend::Vulkan), "GPU expert banks require the Vulkan backend");
         ensure!(!self.kv_precision.is_compact() || matches!(backend, Backend::Auto | Backend::Vulkan), "compact context memory requires the Vulkan backend");
         ensure!(self.kv_placement.is_gpu() || matches!(backend, Backend::Auto | Backend::Vulkan), "RAM context placement requires the Vulkan backend");
         ensure!(self.kv_placement.is_gpu() || self.state_slots == 1, "RAM context placement currently supports one request state slot");
@@ -94,8 +98,11 @@ impl BackendArgs {
     }
     pub fn device_options(&self) -> Result<DeviceOptions> {
         Ok(DeviceOptions {
+            state_slots: self.state_slots,
+            ram_expert_bank_budget_bytes: None,
             fast_math: self.fast_math,
             direct_experts: self.direct_experts,
+            gpu_expert_bank_layers: self.gpu_expert_bank_layers,
             kv_precision: self.kv_precision,
             kv_placement: self.kv_placement,
             host_memory_budget_bytes: self.kv_ram_mib.map(|mib| mib.checked_mul(1024*1024).context("context RAM budget overflow")).transpose()?.unwrap_or(0),
@@ -115,6 +122,7 @@ impl BackendArgs {
     fn permits_cpu_selection(&self) -> bool {
         self.device.is_none() && self.vram_mib == 0 && !self.allow_software_vulkan
             && !self.fast_math && self.direct_experts != Some(true)
+            && self.gpu_expert_bank_layers.unwrap_or(0) == 0
             && !self.kv_precision.is_compact() && self.kv_placement.is_gpu()
             && self.kv_ram_mib.is_none()
     }
@@ -346,14 +354,15 @@ impl RuntimeModel {
         let source = Arc::new(Gguf::open(path)?);
         let checked = Model::load(Arc::clone(&source), context)?;
         ensure!(options.direct_experts != Some(true) || matches!(checked.config().architecture.as_str(), "qwen3" | "qwen3moe"), "direct expert access currently supports ordinary Qwen3 and Qwen3 MoE");
-        let resolved = options.resolve_for_architecture(&checked.config().architecture)?;
+        let mut resolved = options.resolve_for_architecture(&checked.config().architecture)?;
         let backend = resolved.selection.selected;
         ensure!(options.kv_placement.is_gpu() || matches!(checked.config().architecture.as_str(),"qwen3"|"qwen3moe"),
             "RAM context placement currently supports ordinary Qwen3 and Qwen3 MoE");
-        let host_plan = crate::memory::plan_with_kv(&source, context, options.state_slots,
+        let mut host_plan = crate::memory::plan_with_kv(&source, context, options.state_slots,
             backend != Backend::Vulkan, options.expert_ram_mib, options.ram_margin_mib,
             options.kv_precision, options.kv_placement, options.kv_ram_mib)?;
         let (adapter, execution_plan) = if backend == Backend::Vulkan {
+            host_plan.apply_vulkan_budget(&source, &mut resolved.device)?;
             (crate::vulkan::inspect_device(&resolved.device)?,
                 GpuModel::fit_memory_report(checked.config(), &source, &resolved.device)?)
         } else if backend == Backend::Hybrid {
@@ -448,7 +457,7 @@ impl RuntimeModel {
             "planning",
             "Planning RAM, expert storage and sequence state",
         ));
-        let host_plan = crate::memory::plan_with_kv(
+        let mut host_plan = crate::memory::plan_with_kv(
             &g,
             context,
             options.state_slots,
@@ -464,7 +473,7 @@ impl RuntimeModel {
             options.kv_ram_mib,
         )?;
         if backend == Backend::Vulkan {
-            resolved.device.host_memory_budget_bytes = usize::try_from(host_plan.vulkan_host_budget_bytes).context("Vulkan RAM budget exceeds address range")?;
+            host_plan.apply_vulkan_budget(&g, &mut resolved.device)?;
         }
         g.set_expert_cache_capacity(if routed_device_cache {
             host_plan.expert_cache_capacity_bytes
@@ -525,12 +534,25 @@ impl RuntimeModel {
         // Warmup is potentially expensive: only perform it for an accepted
         // tokenizer/model pair. Expert warmup never changes model precision.
         let warmup_start = std::time::Instant::now();
+        let (banked_layers, bank_ram) = match &execution {
+            Execution::Vulkan(model) => model.expert_bank_usage(),
+            _ => (0, 0),
+        };
+        let unused = host_plan.ram_expert_bank_budget_bytes.checked_sub(bank_ram)
+            .context("RAM expert banks exceeded their planned partition")?;
+        if unused > 0 {
+            // Device load has already reduced its own hard RAM cap by this amount.
+            host_plan.ram_expert_bank_budget_bytes = bank_ram;
+            host_plan.vulkan_host_budget_bytes -= unused;
+            host_plan.expert_cache_capacity_bytes += usize::try_from(unused)?;
+            source.resize_expert_cache(host_plan.expert_cache_capacity_bytes)?;
+        }
         let fused_inkling = source.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("inkling2_loop");
         let warmup = if options.expert_warmup && fused_inkling {
             serde_json::json!({"enabled":false,"reason":"fused Inkling experts populate the bounded cache on demand"})
         } else if options.expert_warmup && routed_device_cache {
             progress(LoadStep::Stage("warming", "Preparing the expert cache"));
-            serde_json::to_value(source.warm_expert_cache_with_progress(|total, report| {
+            serde_json::to_value(source.warm_expert_cache_from_layer(banked_layers, |total, report| {
                 progress(LoadStep::Warmup {
                     considered: report.experts_considered,
                     total,
@@ -605,6 +627,25 @@ impl RuntimeModel {
                 m.step_into(s, token, output)
             }
             (Execution::Vulkan(m), RuntimeSequence::Vulkan(s)) => m.step_into(s, token, output),
+            _ => bail!("sequence belongs to another execution backend"),
+        }
+    }
+    /// The server may split a known prompt to check for client disconnects.
+    /// Keep its output reusable at every completed chunk boundary.
+    pub(crate) fn prefill_chunk_into(
+        &self,
+        state: &mut RuntimeSequence,
+        tokens: &[u32],
+        prompt_end: usize,
+        output: &mut Step,
+    ) -> Result<()> {
+        match (&self.execution, state.inner_mut()) {
+            (Execution::Cpu(model) | Execution::Hybrid { model, .. }, RuntimeSequence::Cpu(s)) => {
+                model.prefill_into(s, tokens, output)
+            }
+            (Execution::Vulkan(model), RuntimeSequence::Vulkan(s)) => {
+                model.prefill_chunk_into(s, tokens, prompt_end, output)
+            }
             _ => bail!("sequence belongs to another execution backend"),
         }
     }
@@ -698,7 +739,7 @@ impl RuntimeModel {
         match &self.execution {
             Execution::Vulkan(model) => {
                 let stats = model.memory_stats();
-                if stats["kv_placement"] == "ram" {
+                if stats["kv_placement"] == "ram" || self.host_plan.ram_expert_bank_budget_bytes > 0 {
                     self.host_plan.vulkan_host_budget_bytes.saturating_sub(stats["host_live_allocation_bytes"].as_u64().unwrap_or(0))
                 } else { 0 }
             },
@@ -739,14 +780,14 @@ impl RuntimeModel {
 }
 
 pub fn greedy(logits: &[f32]) -> Result<u32> {
-    ensure!(
-        !logits.is_empty() && logits.iter().all(|x| x.is_finite()),
-        "empty or non-finite logits"
-    );
+    ensure!(!logits.is_empty(), "empty or non-finite logits");
+    let mut best_score = f32::NEG_INFINITY;
     let mut best = 0;
-    for i in 1..logits.len() {
-        if logits[i] > logits[best] {
-            best = i;
+    for (id, &score) in logits.iter().enumerate() {
+        ensure!(score.is_finite(), "empty or non-finite logits");
+        if score > best_score {
+            best = id;
+            best_score = score;
         }
     }
     Ok(u32::try_from(best)?)
@@ -755,6 +796,57 @@ pub fn greedy(logits: &[f32]) -> Result<u32> {
 #[cfg(test)]
 mod backend_selection_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires explicit Vulkan execution"]
+    fn software_vulkan_ram_bank_runtime_fit_and_load() {
+        assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+        // Isolate model-wide environment controls from concurrent tests.
+        if std::env::var_os("NEXTORA_BANK_RUNTIME_TEST_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "runtime::backend_selection_tests::software_vulkan_ram_bank_runtime_fit_and_load"])
+                .env("NEXTORA_BANK_RUNTIME_TEST_CHILD", "1")
+                .env("NEXTORA_RAM_EXPERT_BANK_LAYERS", "1")
+                .env("NEXTORA_GPU_EXPERT_BANK_LAYERS", "0")
+                .status().unwrap();
+            assert!(result.success());
+            return;
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen3moe.gguf");
+        let mut options = args(Backend::Vulkan);
+        options.allow_software_vulkan = true;
+        options.state_slots = 2;
+        options.expert_ram_mib = Some(1);
+        options.expert_warmup = true;
+        options.ram_margin_mib = 0;
+        let fit = RuntimeModel::fit_plan(&path, 32, &options).unwrap();
+        let planned = &fit["host_memory_plan"];
+        let requested = planned["ram_expert_bank_budget_bytes"].as_u64().unwrap();
+        assert!(requested > 0);
+        assert_eq!(planned["vulkan_host_budget_bytes"].as_u64().unwrap(),
+            planned["state_reserve_bytes"].as_u64().unwrap() + requested);
+        let model = RuntimeModel::load(&path, 32, &options).unwrap();
+        let Execution::Vulkan(gpu) = &model.execution else { panic!("expected Vulkan"); };
+        let (layers, used) = gpu.expert_bank_usage();
+        assert_eq!(layers, 1);
+        assert!(used > 0 && used <= requested);
+        assert_eq!(model.host_plan.ram_expert_bank_budget_bytes, used);
+        assert_eq!(model.host_plan.vulkan_host_budget_bytes, model.host_plan.state_reserve_bytes + used);
+        assert_eq!(model.host_plan.expert_cache_capacity_bytes as u64 + used,
+            planned["expert_cache_capacity_bytes"].as_u64().unwrap() + requested);
+        assert_eq!(gpu.memory_stats()["host_allocation_budget_bytes"], model.host_plan.vulkan_host_budget_bytes);
+        assert_eq!(model.source.expert_cache_stats().unwrap().resident_entries, 0);
+        let mut seq = model.new_sequence().unwrap();
+        let logits = model.prefill(&mut seq, &[2, 3]).unwrap().logits;
+        drop(seq);
+        drop(model);
+        options.expert_ram_mib = Some(0);
+        let fallback = RuntimeModel::load(&path, 32, &options).unwrap();
+        let Execution::Vulkan(gpu) = &fallback.execution else { panic!("expected Vulkan"); };
+        assert_eq!(gpu.expert_bank_usage(), (0, 0));
+        let mut seq = fallback.new_sequence().unwrap();
+        assert_eq!(fallback.prefill(&mut seq, &[2, 3]).unwrap().logits, logits);
+    }
 
     #[test]
     fn direct_expert_cli_preserves_automatic_and_explicit_modes() {
@@ -781,6 +873,7 @@ mod backend_selection_tests {
             allow_software_vulkan: false,
             fast_math: false,
             direct_experts: None,
+            gpu_expert_bank_layers: None,
             kv_precision: KvPrecision::F32,
             kv_placement: KvPlacement::Gpu,
             kv_ram_mib: None,

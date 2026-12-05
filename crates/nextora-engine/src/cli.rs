@@ -2,7 +2,7 @@
 use crate::{
     gguf::Gguf,
     model::{Model, Step},
-    runtime::{BackendArgs, RuntimeModel},
+    runtime::{BackendArgs, RuntimeModel, greedy},
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -413,21 +413,6 @@ fn load(input: &Input, reserve: usize) -> Result<Loaded> {
     })
 }
 
-fn greedy(logits: &[f32]) -> Result<u32> {
-    ensure!(!logits.is_empty(), "empty logits");
-    ensure!(
-        logits.iter().all(|v| v.is_finite()),
-        "non-finite logits; generation aborted"
-    );
-    let mut best = 0;
-    for i in 1..logits.len() {
-        if logits[i] > logits[best] {
-            best = i;
-        }
-    }
-    u32::try_from(best).context("token ID exceeds u32")
-}
-
 fn generate(input: Input, max_tokens: usize, json: bool) -> Result<()> {
     let loaded = load(&input, max_tokens)?;
     let model = &loaded.model;
@@ -715,6 +700,8 @@ mod tests {
         assert!(greedy(&[]).is_err());
         assert!(greedy(&[f32::NAN]).is_err());
         assert!(greedy(&[f32::INFINITY]).is_err());
+        assert_eq!(greedy(&[-0.0, 0.0]).unwrap(), 0);
+        assert!(greedy(&[5.0, 4.0, f32::NAN]).is_err());
     }
     #[test]
     fn rates_and_percentiles_are_well_defined() {

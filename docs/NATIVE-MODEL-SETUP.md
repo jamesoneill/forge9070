@@ -54,6 +54,47 @@ read the history across PCIe. Large occupied contexts can therefore be much
 slower. Prefer GPU cache storage when it fits the requested workload; use RAM
 when the extra context capacity is worth measuring that tradeoff.
 
+### Experimental ordinary Qwen3 MoE expert banks
+
+The resident Vulkan engine normally caches selected experts as it runs. Leave
+**GPU expert bank layers** blank to let **Prepare** compare placements on a
+compatible Direct configuration. **Use** loads the saved winner for that model.
+A positive count caps how many leading layers can keep all their expert
+weights in VRAM. Zero disables GPU banks. The corresponding CLI setting is
+`--gpu-expert-bank-layers`. An explicit profile or CLI value takes precedence
+over `NEXTORA_GPU_EXPERT_BANK_LAYERS`.
+
+For an additional placement experiment, set `NEXTORA_RAM_EXPERT_BANK_LAYERS`
+before starting the service. It caps the number of additional complete layers
+in GPU-readable system RAM and defaults to zero.
+
+The GPU router selects the actual experts directly in each complete layer.
+Each covered layer removes one host routing wait per decode token. The loader
+limits placement to whole layers, reserves configured sequence slots and KV
+growth, and leaves room for the uncovered layers' selected weights. RAM banks
+share the expert RAM ceiling with the ordinary host cache. Normal warmup skips
+the covered layers. The runtime report shows the loaded layer counts and bytes
+under `memory.expert_banks`. On a discrete Radeon, system-RAM banks add PCIe
+traffic, so compare decode speed at the same occupied context.
+
+On Windows AMD devices using Direct fast math, single-token decode can poll
+a routing fence for up to 750 microseconds. From 2,048 occupied tokens onward,
+each uncovered layer backs off after repeated timeouts and resumes polling after
+a quick completion. For a matched comparison, set
+`NEXTORA_ADAPTIVE_ROUTING_POLL=0` before loading the model to keep the original
+long-context blocking waits. The `routing_fence_poll` counters report completions,
+timeouts and waits during backoff.
+
+On the validated Windows RX 9070 XT driver, fast Direct execution combines
+query/key head normalization and rotation for ordinary Qwen3 with 128-wide
+heads and unscaled GPU-computed RoPE. The execution memory report shows
+`fused_head_norm_rope` when the model uses it. Set
+`NEXTORA_FUSED_HEAD_NORM_ROPE=0` before loading to measure the separate kernels.
+
+The [Radeon validation report](validation/radeon-expert-banks-2026-11-29.json)
+records the measured decode rates, occupied coding tokens, logit comparisons
+and cache traffic for the Qwen3-30B-A3B Q4_K_M checkpoint.
+
 ## Supported model families
 
 Compatibility is an explicit native capability check, not a promise that every

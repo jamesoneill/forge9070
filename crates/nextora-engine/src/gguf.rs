@@ -139,6 +139,22 @@ pub struct TensorKey {
     pub quantization: u32,
 }
 
+impl TensorKey {
+    /// Identity of a contiguous expert matrix inside this packed GGUF tensor.
+    pub(crate) fn expert_range(self, expert: usize, bytes: usize) -> Result<Self> {
+        let length = bytes as u64;
+        let start = (expert as u64)
+            .checked_mul(length)
+            .context("expert tensor offset overflow")?;
+        ensure!(
+            start.checked_add(length).is_some_and(|end| end <= self.length),
+            "expert tensor is truncated"
+        );
+        let offset = self.offset.checked_add(start).context("expert identity offset overflow")?;
+        Ok(Self { offset, length, ..self })
+    }
+}
+
 pub struct Gguf {
     pub path: PathBuf,
     pub version: u32,
@@ -295,7 +311,7 @@ impl Gguf {
         if count > 1 {
             ensure!(!tensors.is_empty(), "GGUF shard set contains no tensors");
         }
-        Ok(Self {
+        let assembled = Self {
             path: paths[0].clone(),
             version: first.version,
             meta: first.meta,
@@ -307,7 +323,11 @@ impl Gguf {
             paths,
             identity,
             cache: ExpertCache::new(capacity_bytes),
-        })
+        };
+        // Validate the complete descriptor set, including remote catalogue
+        // headers, before any execution path sees a folded checkpoint.
+        crate::prism::Basis::from_gguf(&assembled)?;
+        Ok(assembled)
     }
 
     pub fn shard_paths(&self) -> &[PathBuf] {
@@ -385,6 +405,14 @@ impl Gguf {
 
     pub(crate) fn warm_expert_cache_with_progress(
         &self,
+        progress: impl FnMut(usize, &ExpertWarmupReport),
+    ) -> Result<ExpertWarmupReport> {
+        self.warm_expert_cache_from_layer(0, progress)
+    }
+
+    pub(crate) fn warm_expert_cache_from_layer(
+        &self,
+        first_layer: usize,
         mut progress: impl FnMut(usize, &ExpertWarmupReport),
     ) -> Result<ExpertWarmupReport> {
         let started = std::time::Instant::now();
@@ -410,7 +438,9 @@ impl Gguf {
                     let index: usize = layer
                         .parse()
                         .context("invalid expert tensor layer number")?;
-                    layers.entry(index).or_insert([None; 3])[kind] = Some(name);
+                    if index >= first_layer {
+                        layers.entry(index).or_insert([None; 3])[kind] = Some(name);
+                    }
                 }
             }
         }
@@ -752,19 +782,12 @@ impl<'a> Tensor<'a> {
             .row_bytes(self.width())?
             .checked_mul(self.dims[1] as usize)
             .context("expert tensor size overflow")?;
-        let start = expert
-            .checked_mul(size)
-            .context("expert tensor offset overflow")?;
+        let key = self.key.expert_range(expert, size)?;
+        let start = (key.offset - self.key.offset) as usize;
         let bytes = self
             .bytes
             .get(start..start + size)
             .context("expert tensor is truncated")?;
-        let mut key = self.key;
-        key.offset = key
-            .offset
-            .checked_add(start as u64)
-            .context("expert identity offset overflow")?;
-        key.length = size as u64;
         Ok(Tensor {
             dims: &self.dims[..2],
             ty: self.ty,
@@ -895,6 +918,13 @@ impl Parsed {
                 .with_context(|| format!("read metadata {key}"))?;
             meta.insert(key, value);
         }
+        // Ordinary Q2_0 decoding is not sufficient for folded Prism weights.
+        // Fail closed for every local/remote shard until all consumers implement
+        // the declared activation basis, including inverse row reads.
+        ensure!(
+            cfg!(feature = "experimental-prism") || !crate::prism::declared(&meta),
+            "Prism Hadamard-folded weights are not supported by Nextora; ordinary Q2_0 decoding would produce incorrect output"
+        );
         let count = split_integer(&meta, "split.count", 1)?;
         let number = split_integer(&meta, "split.no", 0)?;
         ensure!(
@@ -1224,6 +1254,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[cfg(not(feature = "experimental-prism"))]
+    #[test]
+    fn folded_weight_metadata_is_rejected_before_tensor_execution() {
+        for key in ["prism.hadamard", "prism.hadamard.weight_names", "prism.hadamard.future_extension"] {
+            let prefix = fixture(&[(key, 4, 1u32.to_le_bytes().to_vec())], &[], &[]);
+            let error = Parsed::read(&prefix).err().expect("folded metadata must be rejected");
+            assert!(format!("{error:#}").contains("Prism Hadamard-folded"));
+            let error = RemoteHeader::parse("folded.gguf", &prefix, prefix.len() as u64)
+                .err().expect("remote catalogue must reject folded metadata");
+            assert!(format!("{error:#}").contains("Prism Hadamard-folded"));
+        }
+        let ordinary = fixture(&[("general.file_type", 4, 1u32.to_le_bytes().to_vec())], &[], &[]);
+        assert!(Parsed::read(&ordinary).is_ok());
     }
 
     #[test]

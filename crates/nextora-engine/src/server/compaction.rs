@@ -347,6 +347,9 @@ mod tests {
         let expired = check_running(&stream, Instant::now()).err().unwrap();
         assert_eq!(expired.status, 504);
         client.shutdown(std::net::Shutdown::Both).unwrap();
+        // Wait for the peer's FIN to reach the server socket before polling it.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(stream.peek(&mut [0u8; 1]).unwrap(), 0);
         let disconnected = check_running(&stream, Instant::now() + Duration::from_secs(5))
             .err()
             .unwrap();
