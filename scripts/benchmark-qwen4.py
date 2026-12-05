@@ -13,6 +13,13 @@ from pathlib import Path
 import subprocess
 import sys
 
+def sha256_stream(path):
+    digest=hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk:=source.read(4*1024*1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 def execute(cmd, *, stdin=None):
     completed=subprocess.run(cmd, input=stdin, text=True, capture_output=True, timeout=3600)
     result={"argv":cmd[1:],"returncode":completed.returncode,
@@ -52,8 +59,8 @@ def main():
     report={"schema":"nextora.qwen4-benchmark.v1",
             "created_utc":dt.datetime.now(dt.timezone.utc).isoformat(),
             "checkpoint_first_shard":str(model),
-            "checkpoint_first_shard_sha256":hashlib.sha256(model.read_bytes()).hexdigest(),
-            "executable_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "checkpoint_first_shard_sha256":sha256_stream(model),
+            "executable_sha256":sha256_stream(binary),
             "backend_requested":args.backend,"prompts_are_not_recorded":True,
             "limitations":["Checkpoint format/runtime compatibility must pass independently",
                 "Recorded driver and adapter must identify an actual device, not llvmpipe",
