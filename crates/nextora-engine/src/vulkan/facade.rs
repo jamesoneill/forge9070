@@ -108,10 +108,33 @@ impl GpuModel {
             Self::Qwen38(_) => bail!("learned DSpark requires an ordinary dense Qwen3 target device"),
         }
     }
+    pub(crate) fn expert_bank_usage(&self) -> (usize, u64) {
+        match self {
+            Self::Ordinary(model) => model.expert_bank_usage(),
+            Self::Qwen38(_) => (0, 0),
+        }
+    }
     pub fn new_sequence(&self) -> Result<GpuSequence> {
         match self {
             Self::Ordinary(m) => Ok(GpuSequence::Ordinary(m.new_sequence()?)),
             Self::Qwen38(m) => Ok(GpuSequence::Qwen38(m.new_sequence()?)),
+        }
+    }
+    pub(crate) fn prefill_chunk_into(
+        &self,
+        sequence: &mut GpuSequence,
+        tokens: &[u32],
+        prompt_end: usize,
+        output: &mut Step,
+    ) -> Result<()> {
+        match (self, sequence) {
+            (Self::Ordinary(model), GpuSequence::Ordinary(state)) => {
+                model.prefill_chunk_into(state, tokens, prompt_end, output)
+            }
+            (Self::Qwen38(model), GpuSequence::Qwen38(state)) => {
+                model.prefill_into(state, tokens, output)
+            }
+            _ => bail!("GPU model and sequence architectures differ"),
         }
     }
     pub fn step_into(&self, s: &mut GpuSequence, token: u32, out: &mut Step) -> Result<()> {

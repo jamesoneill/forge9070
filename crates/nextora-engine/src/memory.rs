@@ -3,6 +3,18 @@ use crate::{gguf::Gguf, vulkan::{KvPlacement, KvPrecision}};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+// Doubling is inexpensive for small caches. At multi-GiB depths a 25%
+// increment leaves more room for experts while keeping total copy work
+// amortized linear. Always use the same rungs as the fit calculation.
+pub(crate) fn next_kv_capacity(current: usize, bytes_per_token: u64, context: usize) -> usize {
+    let increment = if bytes_per_token.saturating_mul(current as u64) <= 512 * 1024 * 1024 {
+        current
+    } else {
+        current.div_ceil(4).div_ceil(256) * 256
+    };
+    current.saturating_add(increment).min(context)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct HostMemoryPlan {
     pub available_bytes: u64,
@@ -13,10 +25,75 @@ pub struct HostMemoryPlan {
     pub ram_context_payload_bytes: u64,
     pub ram_context_peak_bytes: u64,
     pub vulkan_host_budget_bytes: u64,
+    pub ram_expert_bank_budget_bytes: u64,
     pub routed_expert_payload_bytes: u64,
     pub lazy_embedding_payload_bytes: u64,
     pub expert_cache_capacity_bytes: usize,
     pub policy: &'static str,
+}
+
+pub(crate) fn requested_bank_layers(key: &str) -> Result<usize> {
+    match std::env::var(key) {
+        Ok(value) => value.parse().with_context(|| format!("{key} must be a nonnegative layer count")),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(error) => Err(error).context(key.to_owned()),
+    }
+}
+
+impl HostMemoryPlan {
+    pub(crate) fn apply_vulkan_budget(
+        &mut self,
+        source: &Gguf,
+        device: &mut crate::vulkan::DeviceOptions,
+    ) -> Result<()> {
+        if source
+            .meta
+            .get("general.architecture")
+            .and_then(|value| value.as_str())
+            == Some("qwen3moe")
+        {
+            let requested = requested_bank_layers("NEXTORA_RAM_EXPERT_BANK_LAYERS")?;
+            if requested > 0 {
+                // The GPU prefix is bounded by adapter-specific allocations at load.
+                // Size the partition for the largest possible group of requested layers.
+                let mut layers = std::collections::BTreeMap::<usize, usize>::new();
+                for (name, tensor) in &source.tensors {
+                    if matches!(
+                        layer_tensor(name),
+                        Some(
+                            "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight"
+                        )
+                    ) {
+                        let index = name.split('.').nth(1).unwrap().parse::<usize>()?;
+                        let size = layers.entry(index).or_default();
+                        *size = size
+                            .checked_add(tensor.byte_len)
+                            .context("RAM expert bank size overflow")?;
+                    }
+                }
+                let mut sizes: Vec<_> = layers.into_values().collect();
+                sizes.sort_unstable_by(|left, right| right.cmp(left));
+                let payload = sizes
+                    .into_iter()
+                    .take(requested)
+                    .try_fold(0usize, |n, bytes| {
+                        n.checked_add(bytes)
+                            .context("RAM expert banks size overflow")
+                    })?;
+                let partition = self.expert_cache_capacity_bytes.min(payload);
+                self.expert_cache_capacity_bytes -= partition;
+                self.ram_expert_bank_budget_bytes = partition as u64;
+                self.vulkan_host_budget_bytes = self
+                    .vulkan_host_budget_bytes
+                    .checked_add(partition as u64)
+                    .context("Vulkan host budget overflow")?;
+            }
+        }
+        device.ram_expert_bank_budget_bytes = Some(self.ram_expert_bank_budget_bytes);
+        device.host_memory_budget_bytes = usize::try_from(self.vulkan_host_budget_bytes)
+            .context("Vulkan RAM budget exceeds address range")?;
+        Ok(())
+    }
 }
 
 pub fn plan(source: &Gguf, context: usize, slots: usize, host_state: bool, explicit_mib: Option<usize>, margin_mib: usize) -> Result<HostMemoryPlan> {
@@ -78,7 +155,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
     let mut recurrent_layers = 0u64;
     let mut paired_projection_rows = 0u64;
     let mut ram_kv_per_token = 0u64;
-    let mut ram_layer_rows = std::collections::BTreeMap::<u64, u64>::new();
+    let mut largest_ram_row = 0;
     let main_layers = if arch == "qwen35" {
         let total = source.meta.get("qwen35.block_count").and_then(|v| v.as_u64());
         let mtp = source.meta.get("qwen35.nextn_predict_layers").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -115,8 +192,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
             if placement == KvPlacement::Ram {
                 let bytes = precision.row_bytes(usize::try_from(t.dims[1]).context("KV width exceeds address range")?)? as u64;
                 ram_kv_per_token = ram_kv_per_token.checked_add(bytes).context("RAM KV width overflow")?;
-                let per_layer = ram_layer_rows.entry(layer_number.context("KV tensor missing layer number")?).or_default();
-                *per_layer = per_layer.checked_add(bytes).context("RAM KV layer overflow")?;
+                largest_ram_row = bytes.max(largest_ram_row);
             }
             kv_per_token = kv_per_token
                 .checked_add(t.dims[1].checked_mul(4).context("KV width overflow")?)
@@ -181,8 +257,11 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
     let ram_payload = ram_kv_per_token.checked_mul(context as u64).context("RAM context payload overflow")?;
     let mut capacity = context.min(256);
     let mut old_capacity = 0;
-    while capacity < context { old_capacity = capacity; capacity = capacity.saturating_mul(2).min(context); }
-    let ram_overlap = ram_layer_rows.values().copied().max().unwrap_or(0)
+    while capacity < context {
+        old_capacity = capacity;
+        capacity = next_kv_capacity(capacity, ram_kv_per_token, context);
+    }
+    let ram_overlap = largest_ram_row
         .checked_mul(old_capacity as u64).context("RAM context growth overflow")?;
     let ram_peak = ram_payload.checked_add(ram_overlap).context("RAM context peak overflow")?;
     let per_sequence = if arch == "inkling2_loop" {
@@ -247,6 +326,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         ram_context_payload_bytes: ram_payload.checked_mul(slots as u64).context("RAM context slot overflow")?,
         ram_context_peak_bytes: ram_peak.checked_mul(slots as u64).context("RAM context slot overflow")?,
         vulkan_host_budget_bytes: if host_state { 0 } else { state },
+        ram_expert_bank_budget_bytes: 0,
         routed_expert_payload_bytes: experts,
         lazy_embedding_payload_bytes: lazy,
         expert_cache_capacity_bytes: cap,
@@ -636,7 +716,7 @@ mod tests {
         let preliminary = plan_available_kv(&g, context, 1, false, None, 1024, 64*GIB,
             KvPrecision::Q4_64, KvPlacement::Ram, None).unwrap();
         assert_eq!(preliminary.ram_context_payload_bytes, 13_690_208_256);
-        assert_eq!(preliminary.ram_context_peak_bytes, 13_832_814_592);
+        assert_eq!(preliminary.ram_context_peak_bytes, 13_820_698_624);
         assert_eq!(preliminary.vulkan_host_budget_bytes, preliminary.ram_context_peak_bytes + 96*MIB);
         assert_eq!(preliminary.state_reserve_bytes, preliminary.vulkan_host_budget_bytes);
         let available = preliminary.os_margin_bytes + preliminary.dense_page_allowance_bytes

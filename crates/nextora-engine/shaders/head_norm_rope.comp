@@ -1,0 +1,45 @@
+// Ordinary Qwen3, 128 coordinates per head, one workgroup per head.
+// The reduction and rounding points follow the separate RMS and rotary kernels.
+#version 450
+layout(local_size_x = 128) in;
+layout(set=0, binding=0, std430) readonly buffer Norm { float weight[]; };
+layout(set=0, binding=1, std430) readonly buffer Input { float input_values[]; };
+layout(set=0, binding=3, std430) writeonly buffer Output { float rotated[]; };
+layout(set=0, binding=6, std430) buffer Status { uint status; };
+layout(push_constant) uniform Parameters {
+    uint op, width, heads, position, unused0, unused1, unused2, unused3;
+    float epsilon, rope_base;
+} p;
+shared float sums[128];
+shared float normalized[128];
+
+float checked(float value) {
+    if (isnan(value) || isinf(value)) atomicOr(status, 1u);
+    return value;
+}
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint start = gl_WorkGroupID.x * 128u;
+    float x = input_values[start + i];
+    sums[i] = x * x;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (i < stride) sums[i] += sums[i + stride];
+        barrier();
+    }
+    float inv = checked(inversesqrt(checked(sums[0]) / 128.0 + p.epsilon));
+    normalized[i] = checked(x * inv * weight[i]);
+    barrier();
+    if (i < 64u) {
+        float angle = float(p.position) * pow(p.rope_base, -float(i) / 64.0);
+        float lower = normalized[i], upper = normalized[i + 64u];
+        float c = cos(angle), s = sin(angle);
+        // Match the measured Radeon split kernel: round the upper product
+        // first and contract the lower product into the result.
+        float lo = fma(lower, c, -(upper * s));
+        float hi = fma(lower, s, upper * c);
+        rotated[start + i] = checked(lo);
+        rotated[start + i + 64u] = checked(hi);
+    }
+}

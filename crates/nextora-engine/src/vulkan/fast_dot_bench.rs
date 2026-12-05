@@ -296,6 +296,7 @@ fn paired_vulkan_f32_q8_gemv_microbenchmark() {
         kv_placement: crate::vulkan::KvPlacement::Gpu,
         host_memory_budget_bytes: 0,
         memory_budget_bytes: 1024 * 1024 * 1024,
+        ..Default::default()
     };
     let f32_device = Device::new(&options).unwrap();
     let q8_device = Device::new(&DeviceOptions {

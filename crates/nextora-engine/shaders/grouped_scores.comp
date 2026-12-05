@@ -1,0 +1,49 @@
+// A tile of eight subgroup lanes owns one position and reuses each key vector
+// across all eight query heads. Sixteen positions are scored per workgroup.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(set=0,binding=1,std430) readonly buffer Query { float query[]; };
+layout(set=0,binding=2,std430) readonly buffer Keys { float keys[]; };
+layout(set=0,binding=3,std430) writeonly buffer Scores { float scores[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Parameters {
+    uint op; uint tokens; uint heads; uint kv_heads;
+    uint width; uint score_stride; uint unused0; uint unused1;
+    float unused2; float unused3; uint unused4; uint unused5;
+    uint unused6; uint unused7; uint groups_x; uint flags;
+} p;
+
+void main() {
+    uint linear = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint token = 16u * gl_WorkGroupID.x + linear / 8u;
+    uint lane = linear % 8u;
+    uint kv_head = gl_WorkGroupID.y;
+    // Execute each shuffle for every lane, clamping only the masked final tile.
+    uint offset = (min(token, p.tokens - 1u) * 4u + kv_head) * 128u + lane;
+    vec4 key[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint k = offset + i*8u;
+        key[i] = vec4(keys[k],keys[k+64u],keys[k+32u],keys[k+96u]);
+    }
+    for (uint member = 0u; member < 8u; ++member) {
+        uint head = kv_head * 8u + member;
+        // Match the original 128-component reduction tree in each eight-lane tile.
+        precise vec4 partial;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint q = head * 128u + lane + i*8u;
+            precise vec4 products = key[i] * vec4(query[q],query[q+64u],query[q+32u],query[q+96u]);
+            partial[i] = (products.x + products.y) + (products.z + products.w);
+        }
+        precise float sum = (partial.x + partial.z) + (partial.y + partial.w);
+        sum += subgroupShuffleXor(sum, 4u);
+        sum += subgroupShuffleXor(sum, 2u);
+        sum += subgroupShuffleXor(sum, 1u);
+        if (lane == 0u && token < p.tokens) {
+            float score = sum * inversesqrt(float(p.width));
+            if (isnan(score) || isinf(score)) atomicOr(status[0],1u);
+            scores[head * p.score_stride + token] = score;
+        }
+    }
+}

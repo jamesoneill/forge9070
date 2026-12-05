@@ -35,6 +35,8 @@ pub(super) struct ServiceSettings {
     pub(super) fast_math: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) direct_experts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gpu_expert_bank_layers: Option<usize>,
     #[serde(default, skip_serializing_if = "KvPrecision::is_standard")]
     pub(super) kv_precision: KvPrecision,
     #[serde(default, skip_serializing_if = "gpu_placement")]
@@ -74,6 +76,7 @@ impl ServiceSettings {
             threads: None,
             fast_math: args.backend.fast_math,
             direct_experts: args.backend.direct_experts,
+            gpu_expert_bank_layers: args.backend.gpu_expert_bank_layers,
             kv_precision: args.backend.kv_precision,
             kv_placement: args.backend.kv_placement,
             kv_ram_mib: args.backend.kv_ram_mib,
@@ -103,6 +106,7 @@ impl ServiceSettings {
     pub(super) fn validate(&self, args: &ServeArgs) -> Result<()> {
         let backend = self.backend()?;
         ensure!(self.direct_experts != Some(true) || matches!(backend, Backend::Auto | Backend::Vulkan), "direct expert access requires the Vulkan backend");
+        ensure!(self.gpu_expert_bank_layers.unwrap_or(0) == 0 || matches!(backend, Backend::Auto | Backend::Vulkan), "GPU expert banks require the Vulkan backend");
         ensure!(!self.fast_math || matches!(backend, Backend::Auto | Backend::Vulkan), "fast math requires the Vulkan backend");
         ensure!(!self.kv_precision.is_compact() || matches!(backend, Backend::Auto | Backend::Vulkan), "compact context memory requires the Vulkan backend");
         ensure!(self.kv_placement != KvPlacement::Ram || matches!(backend, Backend::Auto | Backend::Vulkan), "RAM context placement requires the Vulkan backend");
@@ -160,6 +164,7 @@ impl ServiceSettings {
         args.backend.cpu = false;
         args.backend.fast_math = self.fast_math;
         args.backend.direct_experts = self.direct_experts;
+        args.backend.gpu_expert_bank_layers = self.gpu_expert_bank_layers;
         args.backend.kv_precision = self.kv_precision;
         args.backend.kv_placement = self.kv_placement;
         args.backend.kv_ram_mib = self.kv_ram_mib;
@@ -1157,6 +1162,29 @@ mod tests {
             assert_eq!(restored.args(&args).unwrap().backend.direct_experts,Some(mode));
             settings.backend="cpu".into();
             assert_eq!(settings.validate(&args).is_err(),mode);
+        }
+    }
+
+    #[test]
+    fn saved_gpu_bank_placement_reaches_device_options_and_legacy_defaults() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Options {
+            #[command(flatten)]
+            args: ServeArgs,
+        }
+        let args = Options::parse_from(["nextora", "--backend", "vulkan"]).args;
+        let original = ServiceSettings::from_args(&args).unwrap();
+        let legacy = serde_json::to_value(&original).unwrap();
+        assert!(legacy.get("gpu_expert_bank_layers").is_none());
+        let mut settings: ServiceSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(settings.gpu_expert_bank_layers, None);
+        for layers in [0, 12] {
+            settings.gpu_expert_bank_layers = Some(layers);
+            let profile = serde_json::to_value(&settings).unwrap();
+            let restored: ServiceSettings = serde_json::from_value(profile).unwrap();
+            let device = restored.args(&args).unwrap().backend.device_options().unwrap();
+            assert_eq!(device.gpu_expert_bank_layers, Some(layers));
         }
     }
 

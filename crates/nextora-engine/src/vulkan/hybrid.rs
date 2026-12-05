@@ -18,11 +18,13 @@ use std::{
 
 mod deferred;
 pub(crate) use deferred::PreparedBatch;
+mod prefill;
 
 #[derive(Debug)]
 struct Cached {
     buffer: Arc<Buffer>,
     last_use: u64,
+    last_prompt_use: u64,
     pinned: bool,
 }
 #[derive(Debug, Default)]
@@ -38,6 +40,7 @@ struct Counters {
     pin_skips: u64,
     batch_uploads: u64,
     transient_uploads: u64,
+    prefill_replacements: u64,
     moe_calls: u64,
     moe_cpu: u64,
 }
@@ -94,6 +97,7 @@ impl RecencyIndex {
 struct State {
     cache: HashMap<TensorKey, Cached>,
     recency: RecencyIndex,
+    prefill: prefill::PromptAdmission,
     clock: u64,
     io: Option<Io>,
     moe: Option<MoeIo>,
@@ -112,6 +116,8 @@ impl State {
         let was_pinned = entry.pinned;
         if refresh {
             entry.last_use = self.clock;
+        } else if previous == 0 {
+            entry.last_prompt_use = self.clock;
         }
         entry.pinned |= pin;
         if !was_pinned && (refresh || pin) {
@@ -127,6 +133,13 @@ impl State {
         self.recency.update(key, previous, current, pinned);
     }
 
+    fn lease_weight(&mut self, key: TensorKey, refresh: bool) -> Option<Arc<Buffer>> {
+        self.clock = self.clock.wrapping_add(1);
+        let weight = self.cached(key, refresh, false)?;
+        self.counts.hits += 1;
+        Some(weight)
+    }
+
     /// A concurrent transfer may have populated this tensor while our GPU
     /// commands were in flight. Preserve that allocation and its active leases.
     fn publish_upload(&mut self, key: TensorKey, buffer: Arc<Buffer>, decode: bool) {
@@ -137,9 +150,35 @@ impl State {
             } else {
                 0
             };
-            slot.insert(Cached { buffer, last_use, pinned: false });
+            slot.insert(Cached {
+                buffer,
+                last_use,
+                last_prompt_use: self.clock,
+                pinned: false,
+            });
             self.recency.update(key, None, last_use, false);
         }
+    }
+
+    fn finish_prefill_upload(&mut self, key: TensorKey, buffer: Arc<Buffer>, free_capacity: bool) {
+        if self.cache.contains_key(&key) {
+            return;
+        }
+        if !free_capacity {
+            let victim = self.prefill.victim(&self.recency, key, self.clock, |candidate, since| {
+                let entry = &self.cache[&candidate];
+                entry.last_prompt_use < since && Arc::strong_count(&entry.buffer) == 1
+            });
+            let Some(victim) = victim else {
+                self.counts.transient_uploads += 1;
+                return;
+            };
+            self.recency.entries.remove(&(0, victim));
+            self.cache.remove(&victim);
+            self.counts.evictions += 1;
+            self.counts.prefill_replacements += 1;
+        }
+        self.publish_upload(key, buffer, false);
     }
 
     fn evict_one(&mut self) -> bool {
@@ -190,13 +229,23 @@ impl GpuMatvecExecutor {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("GPU projection cache lock poisoned"))?;
-        state.clock = state.clock.wrapping_add(1);
-        if let Some(buffer) = state.cached(key, refresh, false) {
-            state.counts.hits += 1;
-            Ok(Some(buffer))
-        } else {
-            Ok(None)
+        Ok(state.lease_weight(key, refresh))
+    }
+
+    pub(crate) fn lease_weights(
+        &self,
+        keys: impl Iterator<Item = Result<TensorKey>>,
+        refresh: bool,
+        weights: &mut Vec<Option<Arc<Buffer>>>,
+    ) -> Result<()> {
+        let mut state = self.state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("GPU projection cache lock poisoned"))?;
+        weights.clear();
+        for key in keys {
+            weights.push(state.lease_weight(key?, refresh));
         }
+        Ok(())
     }
     #[cfg(test)]
     pub(crate) fn cache_recencies(&self) -> std::collections::BTreeMap<TensorKey, u64> {
@@ -213,8 +262,13 @@ impl GpuMatvecExecutor {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("GPU projection cache lock poisoned"))?;
-        while self.device.reserved().saturating_add(bytes as u64) > self.device.budget {
+        while self.device.reserved().saturating_add(bytes as u64) > self.device.budget
+            || self.device.available_allocation_slots() == 0
+        {
             if !state.evict_one() {
+                if self.device.available_allocation_slots() == 0 {
+                    return Err(BudgetExceeded("Vulkan fixed/state allocation needs a free memory allocation slot".into()).into());
+                }
                 return Err(BudgetExceeded(format!(
                     "Vulkan fixed/state memory needs {bytes} bytes beyond available owned budget"
                 ))
@@ -254,7 +308,8 @@ impl GpuMatvecExecutor {
         self.device.direct_experts && self.device.fast_math
     }
 
-    /// Retain cold prompt weights at lowest priority while free capacity allows.
+    /// Retain prompt weights at lowest priority. At the soft ceiling a
+    /// recurring miss may replace an equally sized, less recently used prompt weight.
     /// A hit preserves its decode recency. Direct fast math can evict an idle
     /// entry for a transient upload when the hard allocation limit is reached.
     pub(crate) fn prepare_batch_prefill_free(
@@ -443,8 +498,10 @@ impl GpuMatvecExecutor {
         let retain_prefill = cache_free_prefill
             && self.device.reserved() <= self.device.budget.saturating_mul(9) / 10;
         for (i, buffer) in pending {
-            if admit || retain_prefill {
-                state.publish_upload(tensors[i].cache_key(), buffer, admit);
+            if admit {
+                state.publish_upload(tensors[i].cache_key(), buffer, true);
+            } else if cache_free_prefill {
+                state.finish_prefill_upload(tensors[i].cache_key(), buffer, retain_prefill);
             } else {
                 state.counts.transient_uploads += 1;
             }
@@ -478,6 +535,7 @@ impl GpuMatvecExecutor {
                 report["synchronous_projection_transfers"] = json!(true);
                 report["batched_expert_upload_calls"] = json!(s.counts.batch_uploads);
                 report["transient_prefill_tensor_uploads"] = json!(s.counts.transient_uploads);
+                report["prefill_cache_replacements"] = json!(s.counts.prefill_replacements);
                 report["transfer_compute_overlap"] = json!(false);
                 report["weight_format_preserved"] = json!(true);
             }
@@ -595,6 +653,7 @@ impl GpuMatvecExecutor {
                         Cached {
                             buffer: Arc::clone(&buffer),
                             last_use: state.clock,
+                            last_prompt_use: 0,
                             pinned,
                         },
                     );
@@ -1139,6 +1198,38 @@ mod recency_tests {
 
     fn key(offset: u64) -> TensorKey {
         TensorKey { model: 1, shard: 0, offset, length: 1, quantization: 0 }
+    }
+
+    #[test]
+    #[ignore = "requires explicit Vulkan execution"]
+    fn software_vulkan_state_allocation_reclaims_slots_from_idle_weights() {
+        assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+        let mut executor = GpuMatvecExecutor::new(DeviceOptions {
+            allow_software: true,
+            memory_budget_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        }).unwrap();
+        Arc::get_mut(&mut executor.device).unwrap().properties.limits.max_memory_allocation_count = 2;
+        let held = executor.device.storage(4).unwrap();
+        let cold = executor.device.storage(4).unwrap();
+        {
+            let mut state = executor.state.lock().unwrap();
+            state.publish_upload(key(1), Arc::clone(&held), true);
+            state.publish_upload(key(2), cold, false);
+        }
+        assert_eq!(executor.device.available_allocation_slots(), 0);
+        assert!(executor.device.storage(4).unwrap_err().is::<BudgetExceeded>());
+        executor.make_room(0).unwrap();
+        let ram_kv = executor.device.host_storage(1024).unwrap();
+        let remaining = executor.cache_recencies();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_key(&key(1)));
+        assert!(executor.make_room(1024).unwrap_err().is::<BudgetExceeded>());
+        drop(held);
+        executor.make_room(1024).unwrap();
+        let gpu_kv = executor.device.storage(1024).unwrap();
+        assert_eq!(executor.device.available_allocation_slots(), 0);
+        drop((ram_kv, gpu_kv));
     }
 
     #[test]

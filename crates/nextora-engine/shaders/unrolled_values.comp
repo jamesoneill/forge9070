@@ -1,0 +1,68 @@
+// One wave processes 32 output dimensions for one query head. Preserve the
+// baseline's 128-lane softmax tree and the positional order of the value fold.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=32) in;
+layout(set=0,binding=1,std430) readonly buffer Scores { float scores[]; };
+layout(set=0,binding=2,std430) readonly buffer Values { float values[]; };
+layout(set=0,binding=3,std430) writeonly buffer Output { float output_values[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Parameters {
+    uint op; uint tokens; uint heads; uint kv_heads;
+    uint width; uint score_stride; uint unused0; uint unused1;
+    float unused2; float unused3; uint unused4; uint unused5;
+    uint unused6; uint unused7; uint groups_x; uint flags;
+} p;
+
+// Issue the 32 independent cache reads before the ordered FMA chain. The
+// sequential residual is intentional: splitting the sum changes output bits.
+#define FOR_32(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5) OP(6) OP(7) \
+    OP(8) OP(9) OP(10) OP(11) OP(12) OP(13) OP(14) OP(15) \
+    OP(16) OP(17) OP(18) OP(19) OP(20) OP(21) OP(22) OP(23) \
+    OP(24) OP(25) OP(26) OP(27) OP(28) OP(29) OP(30) OP(31)
+#define LOAD_VALUE(I) float v##I = values[(start + I) * stride + value_base];
+#define FOLD_VALUE(I) precise float product##I = subgroupShuffle(weight,I) * v##I; sum = fma(product##I, inverse, sum);
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+    uint dimension = 32u * gl_WorkGroupID.x + lane;
+    uint score_base = head * p.score_stride;
+    float maximum = -3.402823466e38;
+    for (uint t = lane; t < p.tokens; t += 32u)
+        maximum = max(maximum, scores[score_base + t]);
+    for (uint offset = 16u; offset > 0u; offset >>= 1u)
+        maximum = max(maximum, subgroupShuffleXor(maximum, offset));
+    maximum = subgroupShuffle(maximum, 0u);
+    precise vec4 partial = vec4(0.0);
+    for (uint start = lane; start < p.tokens; start += 128u) {
+        for (uint part = 0u; part < 4u; ++part) {
+            uint t = start + 32u * part;
+            if (t < p.tokens)
+                partial[part] += exp(scores[score_base + t] - maximum);
+        }
+    }
+    precise float total = (partial.x + partial.z) + (partial.y + partial.w);
+    for (uint offset = 16u; offset > 0u; offset >>= 1u)
+        total += subgroupShuffleXor(total, offset);
+    float inverse = 1.0 / subgroupShuffle(total, 0u);
+    uint value_base = (head / (p.heads / p.kv_heads)) * 128u + dimension;
+    uint stride = p.kv_heads * 128u;
+    float sum = 0.0;
+    uint start = 0u;
+    for (; start + 32u <= p.tokens; start += 32u) {
+        float weight = exp(scores[score_base + start + lane] - maximum);
+        FOR_32(LOAD_VALUE)
+        FOR_32(FOLD_VALUE)
+    }
+    if (start < p.tokens) {
+        uint count = p.tokens - start;
+        float weight = lane < count ? exp(scores[score_base + start + lane] - maximum) : 0.0;
+        for (uint j = 0u; j < count; ++j) {
+            precise float product = subgroupShuffle(weight,j) * values[(start + j) * stride + value_base];
+            sum = fma(product, inverse, sum);
+        }
+    }
+    if (isnan(sum) || isinf(sum)) atomicOr(status[0],1u);
+    output_values[head * 128u + dimension] = sum;
+}

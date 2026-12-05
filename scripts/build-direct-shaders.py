@@ -154,7 +154,10 @@ def main() -> None:
                     "Validate new compiler output before updating the expected hash.")
             outputs.append(final)
         for name, expected in [
+            ("head_norm_rope", "047eb60a6ad280fd3e418932a41eec08a3b6779e4cb0a28b0948e805fe0c779e"),
             ("router_f32", "a55f1e9307c720109d102bcfc790c12cdae1c68ba4d3eee9e65a1961dfde4bdb"),
+            ("grouped_scores", "7cce490759b8b5f2022a45105f84a1df1795f1499cd9aac5c7c5e4317beb9b29"),
+            ("unrolled_values", "1d618bbc69783d319ca23db0014c1a47aa8f6afaa5bf2c9c6199fd050549719f"),
             ("tiled_scores", "0cd2d1db2b8b6a04d132111383d66f4942cb783baebbae27246d9bbf712318b3"),
             ("long_attention", "5510348002d515b30bbb3da9b3e24a91fa2214f85c540f9c6e4847af882f6abe"),
         ]:

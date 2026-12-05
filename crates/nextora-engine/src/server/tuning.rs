@@ -60,9 +60,21 @@ impl Tuning {
         let executable = std::env::current_exe()
             .ok()
             .and_then(|path| metadata_stamp(&path).ok());
-        let description = json!({"engine":crate::ENGINE_VERSION,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+        let mut description = json!({"engine":crate::ENGINE_VERSION,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
             "cpu":cpu,"cpus":std::thread::available_parallelism().map(usize::from).unwrap_or(1),
             "hardware":stable_hardware(crate::runtime::hardware_report()),"executable":executable});
+        // The tuning subprocess inherits these execution settings. A result
+        // measured with different bank placement or kernels must be remeasured.
+        for key in [
+            "NEXTORA_GPU_EXPERT_BANK_LAYERS",
+            "NEXTORA_RAM_EXPERT_BANK_LAYERS",
+            "NEXTORA_FUSED_HEAD_NORM_ROPE",
+            "NEXTORA_ADAPTIVE_ROUTING_POLL",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                description["execution_overrides"][key] = json!(value);
+            }
+        }
         Self {
             state: Mutex::new(Job::default()),
             cancel: AtomicBool::new(false),
@@ -127,6 +139,7 @@ fn identity_path(server: &Server, path: &Path, settings: &ServiceSettings) -> Re
         "device":settings.device,"vram_mib":settings.vram_mib,"expert_ram_mib":settings.expert_ram_mib,"ram_margin_mib":settings.ram_margin_mib}});
     // Preserve existing profile identities when the new setting was omitted.
     if let Some(mode) = settings.direct_experts { identity["limits"]["direct_experts"] = json!(mode); }
+    if let Some(layers) = settings.gpu_expert_bank_layers { identity["limits"]["gpu_expert_bank_layers"] = json!(layers); }
     Ok(hash(&identity))
 }
 fn identity(server: &Server, model: &ServedModel, settings: &ServiceSettings) -> Result<String> {
@@ -369,6 +382,9 @@ fn start(server: &Arc<Server>, input: Start, use_saved: bool) -> Result<(u16, Va
             );
         }
         profile.settings.max_tokens = profile.settings.max_tokens.min(profile.settings.ctx - 1);
+        if found.architecture != "qwen3moe" {
+            profile.settings.gpu_expert_bank_layers = None;
+        }
         if !matches!(found.architecture.as_str(), "qwen3" | "qwen3moe") {
             profile.settings.fast_math = false;
             profile.settings.direct_experts = None;

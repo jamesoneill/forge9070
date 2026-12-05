@@ -29,6 +29,7 @@ fn target(context: usize) -> RuntimeModel {
             allow_software_vulkan: false,
             fast_math: false,
             direct_experts: None,
+            gpu_expert_bank_layers: None,
             kv_precision: KvPrecision::F32,
             kv_placement: KvPlacement::Gpu,
             kv_ram_mib: None,

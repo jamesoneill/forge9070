@@ -61,7 +61,7 @@ fn software_vulkan_direct_expert_arrays_all_formats_and_rebinding() {
                 let weights:Vec<_>=models.iter().map(|m|device.upload(m.tensor("matrix").unwrap().bytes()).unwrap()).collect();
                 let word_dispatches = device.stats()["expert_word_dispatches"].as_u64().unwrap();
                 commands.begin().unwrap();
-                commands.update_weight_slots(gemv.set,&weights).unwrap();
+                commands.update_weight_arrays([gemv.set], slots, |_, slot| &weights[slot]).unwrap();
                 unsafe { device.raw.cmd_fill_buffer(commands.raw,status.raw,0,4,0); }
                 commands.transfer_to_compute();
                 if q8 {commands.record(&quant,&quant.push,quant.groups);}

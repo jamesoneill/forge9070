@@ -198,6 +198,10 @@ fn name_ok(name: &str) -> bool {
 }
 
 impl ChatRequest {
+    pub(crate) fn is_plain_greedy(&self) -> bool {
+        self.temperature == 0.0 && self.frequency_penalty == 0.0 && self.presence_penalty == 0.0
+    }
+
     pub fn parse(v: &Value, max_output: usize) -> Result<Self> {
         let object = v.as_object().context("request must be a JSON object")?;
         let allowed = [
@@ -481,15 +485,15 @@ impl Sampler {
         s
     }
     pub fn sample(&mut self, logits: &[f32], r: &ChatRequest) -> Result<u32> {
-        ensure!(
-            !logits.is_empty() && logits.iter().all(|x| x.is_finite()),
-            "non-finite/empty model logits"
-        );
-        if r.temperature == 0.0 && r.frequency_penalty == 0.0 && r.presence_penalty == 0.0 {
+        if r.is_plain_greedy() {
             let token = crate::runtime::greedy(logits)?;
             *self.counts.entry(token).or_default() += 1;
             return Ok(token);
         }
+        ensure!(
+            !logits.is_empty() && logits.iter().all(|x| x.is_finite()),
+            "non-finite/empty model logits"
+        );
         self.scratch.clear();
         self.scratch.extend(
             logits

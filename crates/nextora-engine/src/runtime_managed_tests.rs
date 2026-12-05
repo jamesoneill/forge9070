@@ -14,6 +14,7 @@ fn options(backend: Backend, slots: usize) -> BackendArgs {
         allow_software_vulkan: backend == Backend::Vulkan,
         fast_math: false,
         direct_experts: None,
+        gpu_expert_bank_layers: None,
         kv_precision: KvPrecision::F32,
         kv_placement: KvPlacement::Gpu,
         kv_ram_mib: None,
@@ -55,7 +56,9 @@ fn managed_cpu_two_models_keep_owner_slots_and_reservations_until_state_drops() 
     assert!(first.new_sequence().is_err());
     let mut b = second.new_sequence().unwrap();
     let a_out = first.prefill(&mut a, &[2, 4, 6]).unwrap();
-    let b_out = second.prefill(&mut b, &[2, 4, 6]).unwrap();
+    let mut b_out = Step::default();
+    second.prefill_chunk_into(&mut b, &[2, 4], 3, &mut b_out).unwrap();
+    second.prefill_chunk_into(&mut b, &[6], 3, &mut b_out).unwrap();
     assert_eq!(a_out.logits, b_out.logits);
     assert_eq!(a_out.hidden, b_out.hidden);
     assert!(second.prefill(&mut a, &[3]).is_err());
@@ -177,6 +180,9 @@ fn managed_scope_is_checked_before_device_creation_and_slots_change_reserve() {
             .is_err()
     );
     let mut fast = options(Backend::Vulkan, 1);
+    let mut banked = fast.clone();
+    banked.gpu_expert_bank_layers = Some(1);
+    assert!(resources.preflight(&path, 16, &banked).err().unwrap().to_string().contains("expert banks"));
     fast.fast_math = true;
     assert!(resources.preflight(&path, 16, &fast).is_err());
     assert!(resources.report()["shared_device"].is_null());

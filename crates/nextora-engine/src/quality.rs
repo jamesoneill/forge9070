@@ -110,6 +110,7 @@ fn backend_options(backend:Backend, args:&QualityArgs)->BackendArgs{
         allow_software_vulkan:false,
         fast_math:false,
         direct_experts:None,
+        gpu_expert_bank_layers:None,
         kv_precision:crate::vulkan::KvPrecision::F32,
         kv_placement:crate::vulkan::KvPlacement::Gpu,
         kv_ram_mib:None,

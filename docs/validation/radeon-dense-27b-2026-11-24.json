@@ -1,0 +1,250 @@
+{
+  "model_file_name": "Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-LOW-MTP-IQ4_XS.gguf",
+  "model_file_bytes": 15309039136,
+  "native_binary_sha256": "D4E93BB8E4B4897BCA45302CFA901E0B5465BF907BC205B4410578502D33CE17",
+  "model_max_ctx": 262144,
+  "architecture": "qwen35",
+  "run_configuration": {
+    "started": "2026-11-24T20:22:57.9671121Z",
+    "prompt": "def square(x):",
+    "gpu_name": "AMD Radeon RX 9070 XT",
+    "gpu_vendor_id": 4098,
+    "gpu_device_id": 30032,
+    "gpu_snapshot_available_bytes": 16168480768,
+    "gpu_budget_mib": 14500,
+    "worker_threads": 16,
+    "warmup": 1,
+    "reps": 1,
+    "decode_steps": 16,
+    "context_capacity": 4096,
+    "host_free_kib": 36033084,
+    "exit_code": 0,
+    "elapsed_wall_seconds": 56.105181699999996
+  },
+  "prompt_ids": [
+    727,
+    9057,
+    2007,
+    1590
+  ],
+  "measured_sample": {
+    "aggregate_decode_steps_per_second": 3.6116715409560056,
+    "aggregate_prefill_tokens_per_second": 3.6012348994593735,
+    "decode_seconds": 4.4300817,
+    "greedy_checksum": [
+      16390829948623214463
+    ],
+    "prefill_seconds": 1.1107301,
+    "request_decode_completion_seconds": [
+      4.4300785
+    ],
+    "request_prefill_seconds": [
+      1.110724
+    ]
+  },
+  "load_seconds_excluded": 0.933835,
+  "gpu_stats_cumulative_including_warmup": {
+    "allocation_budget_bytes": 15204352000,
+    "batched_expert_upload_calls": 0,
+    "batched_moe_calls": 0,
+    "budget_is_owned_allocation_limit_not_free_vram": true,
+    "cache_evictions": 0,
+    "cache_hits": 19377,
+    "cache_misses": 497,
+    "cached_packed_weight_bytes": 14385500160,
+    "cached_tensors": 497,
+    "compute_dispatches": 19874,
+    "cpu_budget_fallback_calls": 0,
+    "cpu_moe_budget_fallback_calls": 0,
+    "cpu_small_projection_calls": 0,
+    "cpu_unsupported_format_calls": 0,
+    "dense_pin_skips": 0,
+    "direct_expert_weights_enabled": false,
+    "direct_expert_weights_supported": true,
+    "eviction_candidates_examined": 0,
+    "eviction_index_entries": 497,
+    "execution": "hybrid_cpu_state_gpu_projections",
+    "expert_word_dispatches": 0,
+    "f32_router_dispatches": 0,
+    "fast_math": false,
+    "gpu_projection_calls": 19874,
+    "group_compute_barriers": false,
+    "grouped_dispatches": 0,
+    "grouped_score_dispatches": 0,
+    "high_water_allocation_bytes": 14386563080,
+    "host_allocation_budget_bytes": 25646630912,
+    "host_high_water_allocation_bytes": 17840132,
+    "host_live_allocation_bytes": 1062916,
+    "kv_placement": "gpu",
+    "live_allocation_bytes": 14386563080,
+    "live_allocations": 503,
+    "long_attention_dispatches": 0,
+    "pinned_dense_bytes": 0,
+    "queue_submissions": 20929,
+    "readback_bytes": 658491016,
+    "software": false,
+    "synchronous_projection_transfers": true,
+    "tiled_score_dispatches": 0,
+    "total_live_allocation_bytes": 14387625996,
+    "transfer_compute_overlap": false,
+    "transient_prefill_tensor_uploads": 0,
+    "unrolled_value_dispatches": 0,
+    "uploaded_bytes": 14928834560,
+    "weight_format_preserved": true
+  },
+  "measured_phase_counters_derived": {
+    "prefill": {
+      "tokens": 4,
+      "seconds": 1.1107301,
+      "gpu_projection_calls": 1985,
+      "compute_dispatches": 1985,
+      "synchronous_submissions": 1985,
+      "cached_projection_hits": 1985,
+      "weight_misses": 0,
+      "weight_evictions": 0,
+      "host_to_gpu_activation_bytes": 54284288,
+      "gpu_to_host_bytes_including_status": 63465220
+    },
+    "decode": {
+      "tokens": 16,
+      "seconds": 4.4300817,
+      "gpu_projection_calls": 7952,
+      "compute_dispatches": 7952,
+      "synchronous_submissions": 7952,
+      "cached_projection_hits": 7952,
+      "weight_misses": 0,
+      "weight_evictions": 0,
+      "host_to_gpu_activation_bytes": 217382912,
+      "gpu_to_host_bytes_including_status": 265780288
+    }
+  },
+  "phase_derivation": "Stock hybrid reports cumulative projection counters. The two identical passes perform the same calls. 497 projections per greedy step, all device-resident after warmup. Earlier prompt tokens skip the vocabulary head. Reconstructed activation transfers and calls exactly reconcile to GPU totals including weight upload. Clock rate and power sampled across the invocation.",
+  "unloaded_windows_fit": [
+    {
+      "ctx": 4096,
+      "details": {
+        "available_bytes": 36850810880,
+        "dense_page_allowance_bytes": 15298043904,
+        "expert_cache_capacity_bytes": 0,
+        "lazy_embedding_payload_bytes": 0,
+        "os_margin_bytes": 4294967296,
+        "policy": "explicit_bounded_owned_expert_cache",
+        "ram_context_payload_bytes": 0,
+        "ram_context_peak_bytes": 0,
+        "routed_expert_payload_bytes": 0,
+        "state_reserve_bytes": 1617428480,
+        "state_slots": 1,
+        "vulkan_host_budget_bytes": 0
+      },
+      "status": "planned"
+    },
+    {
+      "ctx": 16384,
+      "details": {
+        "available_bytes": 36844785664,
+        "dense_page_allowance_bytes": 15298043904,
+        "expert_cache_capacity_bytes": 0,
+        "lazy_embedding_payload_bytes": 0,
+        "os_margin_bytes": 4294967296,
+        "policy": "explicit_bounded_owned_expert_cache",
+        "ram_context_payload_bytes": 0,
+        "ram_context_peak_bytes": 0,
+        "routed_expert_payload_bytes": 0,
+        "state_reserve_bytes": 4838653952,
+        "state_slots": 1,
+        "vulkan_host_budget_bytes": 0
+      },
+      "status": "planned"
+    },
+    {
+      "ctx": 32768,
+      "details": {
+        "available_bytes": 36843683840,
+        "dense_page_allowance_bytes": 15298043904,
+        "expert_cache_capacity_bytes": 0,
+        "lazy_embedding_payload_bytes": 0,
+        "os_margin_bytes": 4294967296,
+        "policy": "explicit_bounded_owned_expert_cache",
+        "ram_context_payload_bytes": 0,
+        "ram_context_peak_bytes": 0,
+        "routed_expert_payload_bytes": 0,
+        "state_reserve_bytes": 9133621248,
+        "state_slots": 1,
+        "vulkan_host_budget_bytes": 0
+      },
+      "status": "planned"
+    },
+    {
+      "ctx": 65536,
+      "details": {
+        "available_bytes": 36837711872,
+        "dense_page_allowance_bytes": 15298043904,
+        "expert_cache_capacity_bytes": 0,
+        "lazy_embedding_payload_bytes": 0,
+        "os_margin_bytes": 4294967296,
+        "policy": "explicit_bounded_owned_expert_cache",
+        "ram_context_payload_bytes": 0,
+        "ram_context_peak_bytes": 0,
+        "routed_expert_payload_bytes": 0,
+        "state_reserve_bytes": 17723555840,
+        "state_slots": 1,
+        "vulkan_host_budget_bytes": 0
+      },
+      "status": "planned"
+    },
+    {
+      "ctx": 131072,
+      "reason": "dense-page and sequence-state allowance exceeds available RAM; reduce context or concurrent slots",
+      "status": "not_available"
+    },
+    {
+      "ctx": 262144,
+      "reason": "dense-page and sequence-state allowance exceeds available RAM; reduce context or concurrent slots",
+      "status": "not_available"
+    }
+  ],
+  "host_estimate": {
+    "dense_pages": 15298043904,
+    "fixed_state": 543686656,
+    "per_token_state_and_growth_allowance": 262144,
+    "os_margin": 4294967296
+  },
+  "telemetry": {
+    "sample_count": 56,
+    "sample_interval_s": 1,
+    "scope": "Windows ADL snapshots during the entire invocation, including cold loading and warmup",
+    "power_scheme": "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)",
+    "sampled": {
+      "gfx_MHz": {
+        "min": 62,
+        "median": 167.5,
+        "max": 3254
+      },
+      "mem_MHz": {
+        "min": 2505,
+        "median": 2505.0,
+        "max": 2505
+      },
+      "gpu_busy_pct": {
+        "min": 5,
+        "median": 13.0,
+        "max": 99
+      },
+      "board_W": {
+        "min": 50,
+        "median": 51.0,
+        "max": 292
+      },
+      "hotspot_C": {
+        "min": 52,
+        "median": 52.0,
+        "max": 82
+      },
+      "edge_C": {
+        "min": 50,
+        "median": 50.0,
+        "max": 54
+      }
+    }
+  }
+}

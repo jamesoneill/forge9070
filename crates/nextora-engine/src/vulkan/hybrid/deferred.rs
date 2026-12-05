@@ -132,10 +132,11 @@ impl GpuMatvecExecutor {
             .uploads
             .fetch_add(batch.bytes as u64, Ordering::Relaxed);
         for (key, buffer) in batch.pending {
-            if batch.admit || self.device.reserved() <= self.device.budget * 9 / 10 {
-                state.publish_upload(key, buffer, batch.admit);
+            if batch.admit {
+                state.publish_upload(key, buffer, true);
             } else {
-                state.counts.transient_uploads += 1;
+                let free_capacity = self.device.reserved() <= self.device.budget.saturating_mul(9) / 10;
+                state.finish_prefill_upload(key, buffer, free_capacity);
             }
         }
         Ok(())

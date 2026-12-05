@@ -1,0 +1,332 @@
+{
+  "schema": "nextora.attention-regression.v1",
+  "date_utc": "2026-11-24",
+  "workload": "One single-user greedy decode over a real 4096-token Rust prefix on Qwen3-30B-A3B-abliterated Q4_K_M, followed by 64 single-token evaluations.",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 9950X3D (16 cores)",
+    "gpu": "AMD Radeon RX 9070 XT",
+    "os": "Windows",
+    "backend": "native Vulkan",
+    "driver": "AMD proprietary 26.11.2 (LLPC)"
+  },
+  "revisions": {
+    "baseline": "1f462dd865957f7c5b4e33a4bcf12e6d562104c1",
+    "production_with_measured_shader_binaries": "ba0d73f059e022edad5bc12ea024ded2d2486ce9",
+    "shader_sha256": {
+      "grouped_scores.spv": "7cce490759b8b5f2022a45105f84a1df1795f1499cd9aac5c7c5e4317beb9b29",
+      "unrolled_values.spv": "1d618bbc69783d319ca23db0014c1a47aa8f6afaa5bf2c9c6199fd050549719f"
+    },
+    "active_shaders_by_arm": {
+      "baseline": [],
+      "wide_scores": [
+        "grouped_scores.spv"
+      ],
+      "unrolled_values": [
+        "unrolled_values.spv"
+      ],
+      "both": [
+        "grouped_scores.spv",
+        "unrolled_values.spv"
+      ]
+    },
+    "active_window_inclusive": [
+      2048,
+      40960
+    ]
+  },
+  "checkpoint": {
+    "repo": "mradermacher/Qwen3-30B-A3B-abliterated-GGUF",
+    "revision": "5eed9fdfc8dd2a614fa0f344befbb68d9e049978",
+    "filename": "Qwen3-30B-A3B-abliterated.Q4_K_M.gguf",
+    "bytes": 18556686304,
+    "sha256": "60549f0232ed856dd0268e006e8f764620ea3eeaac3239ff0843e647dd9ae128"
+  },
+  "settings": {
+    "context_capacity": 40960,
+    "occupied": 4096,
+    "steps": 64,
+    "gpu_vram_budget_mib": 14000,
+    "host_expert_cache_mib": 24576,
+    "fast_math": true,
+    "expert_graph_reuse": true,
+    "direct_experts": true,
+    "kv": "F32 GPU",
+    "threads": 16,
+    "expert_read_kib": 1024
+  },
+  "coding_prefix": {
+    "bytes": 16239,
+    "sha256": "799d0ae03650137544e97a81e10b7c6062597efdb39ed17e7e15648ad33e6df6",
+    "uint32_le_token_ids_sha256": "67b31365458269d317f6f379671b11a6050761efb400ee79fb9e003a74043a01"
+  },
+  "timed_protocol": "One model and sequence, old attention builds the prefix. All four arms use the same preserved prefix, first logits and warmed expert state. Reset occupied position to 4096 before each sample, then run 64 greedy steps with full vocabulary readback; model load, prefix evaluation and correctness checks excluded. Run each arm once to warm, then four timed crossover rounds, in the order below.",
+  "timed_order_by_repetition": [
+    [
+      "baseline",
+      "wide_scores",
+      "unrolled_values",
+      "both"
+    ],
+    [
+      "both",
+      "unrolled_values",
+      "wide_scores",
+      "baseline"
+    ],
+    [
+      "wide_scores",
+      "unrolled_values",
+      "both",
+      "baseline"
+    ],
+    [
+      "baseline",
+      "both",
+      "unrolled_values",
+      "wide_scores"
+    ]
+  ],
+  "decode": {
+    "baseline": {
+      "tok_s_by_repetition": [
+        17.304018,
+        17.095912,
+        17.140352,
+        17.254138
+      ],
+      "median_tok_s": 17.197245,
+      "median_ms_per_token": 58.149486,
+      "new_attention_dispatches_per_64_steps": 0
+    },
+    "wide_scores": {
+      "tok_s_by_repetition": [
+        17.646222,
+        17.62837,
+        17.555573,
+        17.607209
+      ],
+      "median_tok_s": 17.61779,
+      "median_ms_per_token": 56.760829,
+      "new_attention_dispatches_per_64_steps": 3072
+    },
+    "unrolled_values": {
+      "tok_s_by_repetition": [
+        21.635193,
+        21.682443,
+        21.792977,
+        21.716509
+      ],
+      "median_tok_s": 21.699476,
+      "median_ms_per_token": 46.084091,
+      "new_attention_dispatches_per_64_steps": 3072
+    },
+    "both": {
+      "tok_s_by_repetition": [
+        22.371519,
+        22.623455,
+        22.314208,
+        22.544533
+      ],
+      "median_tok_s": 22.458026,
+      "median_ms_per_token": 44.528172,
+      "new_attention_dispatches_per_64_steps": 6144
+    }
+  },
+  "improvement": {
+    "percent_tok_s": 30.591,
+    "median_ms_per_token_saved": 13.6213,
+    "ms_per_token_to_remove_for_60_tok_s": 27.8615
+  },
+  "same_counter_deltas_in_all_16_timed_samples_per_64_steps": {
+    "queue_submissions": 3136,
+    "compute_dispatches": 80128,
+    "readback_bytes": 64794880,
+    "uploaded_bytes": 0,
+    "cpu_projection_fallbacks": 0,
+    "cpu_expert_fallbacks": 0,
+    "gpu_expert_executions": 24576,
+    "direct_expert_source_bytes": 70212648960,
+    "cache_hits": 73728,
+    "cache_misses": 0,
+    "cache_evictions": 0
+  },
+  "owned_gpu_bytes": {
+    "budget": 14680064000,
+    "live_during_decode": 14679870856,
+    "high_water_to_end_of_timed_samples": 14680055176
+  },
+  "sensors_median_per_arm_during_timed_samples_1hz": {
+    "baseline": {
+      "points": 15,
+      "gpu_mhz": 3357,
+      "board_w": 167,
+      "hotspot_c": 66
+    },
+    "wide_scores": {
+      "points": 13,
+      "gpu_mhz": 3361,
+      "board_w": 164,
+      "hotspot_c": 65
+    },
+    "unrolled_values": {
+      "points": 12,
+      "gpu_mhz": 3350.0,
+      "board_w": 180.0,
+      "hotspot_c": 68.0
+    },
+    "both": {
+      "points": 12,
+      "gpu_mhz": 3354.0,
+      "board_w": 175.0,
+      "hotspot_c": 67.0
+    }
+  },
+  "correctness": {
+    "precision": "float32 bit patterns",
+    "protocol": "Each arm replays the final prompt token on the reference prefix, then follows all 64 baseline greedy token IDs. Compare all 151936 logits at each of the 65 positions. The combined arm additionally rebuilds the entire prompt from token zero before verifying all 48 layers of initialized K/V and comparing every logit again.",
+    "logits_compared_per_arm": 9875840,
+    "bit_mismatches_by_arm": {
+      "wide_scores": 0,
+      "unrolled_values": 0,
+      "both": 0
+    },
+    "full_rebuild_logit_bit_mismatches": 0,
+    "full_rebuild_new_attention_dispatches": 196704,
+    "kv_bytes_hashed": 805306368,
+    "full_prefix_kv_sha256_both_builds": "4607817bf083d6889952865cb29fbbd9052b498ec741027aabffdedd6338d013",
+    "greedy_token_fnv1a64_decimal": "8679547059805491251"
+  },
+  "isolated_kernels": {
+    "metric": "GPU timestamp microseconds, median of six measured dispatches after one warmup. Synthetic signed F32 data, 32 query heads, 4 KV heads, head dimension 128. Every candidate output word, status and unwritten padding matched the reference at each listed length. 40960 measures a synthetic invocation at that length.",
+    "medians_by_occupied": {
+      "4096": {
+        "score": {
+          "existing": 48.76,
+          "candidate": 14.38
+        },
+        "value": {
+          "existing": 159.68,
+          "candidate": 101.3
+        }
+      },
+      "40960": {
+        "score": {
+          "existing": 850.78,
+          "candidate": 238.86
+        },
+        "value": {
+          "existing": 1521.68,
+          "candidate": 814.18
+        }
+      }
+    }
+  },
+  "reproduce": {
+    "from": "A clean Git checkout with the listed revisions and the verified GGUF checkpoint on Windows. Keep the same GPU and driver for numeric comparisons.",
+    "create_exact_prompt_python": [
+      "from hashlib import sha256",
+      "from pathlib import Path",
+      "from subprocess import check_output",
+      "source = 'crates/nextora-engine/src/vulkan/resident.rs'",
+      "def lines(commit):",
+      "    return check_output(['git', 'show', commit + ':' + source]).splitlines(keepends=True)",
+      "a, b = lines('1f462dd865957f7c5b4e33a4bcf12e6d562104c1'), lines('4ac299eec2edacc1e324f5563427a2761772eecc')",
+      "prompt = b''.join(a[:42] + a[46:141] + a[142:363] + b[167:171] + a[385:511])[:16239]",
+      "assert sha256(prompt).hexdigest() == '799d0ae03650137544e97a81e10b7c6062597efdb39ed17e7e15648ad33e6df6'",
+      "Path('coding-4096.txt').write_bytes(prompt)"
+    ],
+    "environment": {
+      "RAYON_NUM_THREADS": "16",
+      "NEXTORA_REUSE_EXPERT_GRAPH": "1",
+      "NEXTORA_EXPERT_READ_KIB": "1024"
+    },
+    "independent_cli_timing": [
+      "Build the baseline and candidate in separate checkouts using cargo build --locked --release -p nextora-engine --bin nextora. Use a binary file handle for stdin to preserve the prompt bytes, e.g. subprocess.run([binary, *cli_argv], stdin=open(\"coding-4096.txt\",\"rb\"), check=True). Replace the checkpoint placeholder, use a distinct output file per build and assert prompt_tokens_per_request == 4096 and identical_greedy_checksums. This public CLI rerun reloads the prefix per iteration. The published crossover instead alternated arms on one resident prefix to control differences in expert-cache history."
+    ],
+    "cli_argv": [
+      "--threads",
+      "16",
+      "bench",
+      "--backend",
+      "vulkan",
+      "--device",
+      "0",
+      "--vram-mib",
+      "14000",
+      "--expert-ram-mib",
+      "24576",
+      "--ctx",
+      "40960",
+      "--kv-precision",
+      "f32",
+      "--kv-placement",
+      "gpu",
+      "--expert-warmup",
+      "true",
+      "--fast-math",
+      "true",
+      "--direct-experts",
+      "true",
+      "--model",
+      "CHECKPOINT.gguf",
+      "--prompt",
+      "-",
+      "--decode-steps",
+      "64",
+      "--requests",
+      "1",
+      "--warmup",
+      "1",
+      "--reps",
+      "4",
+      "--json-out",
+      "bench.json"
+    ],
+    "public_api_correctness": [
+      "In each checkout create crates/nextora-engine/examples/verify_attention_4k.rs from the lines below, joined with newlines. Run cargo run --release --locked -p nextora-engine --example verify_attention_4k -- CHECKPOINT.gguf coding-4096.txt on the same adapter. Check both input and KV digests and the 64-token checksum against this record. Compare the full-logit SHA256 between builds. The original crossover counted every bit difference directly."
+    ],
+    "verify_attention_4k_rs": [
+      "use anyhow::Result;",
+      "use nextora_engine::{gguf::Gguf, runtime::greedy, tokenizer::Tokenizer, vulkan::{DeviceOptions, GpuModel}};",
+      "use sha2::{Digest, Sha256};",
+      "use std::{env, fs, sync::Arc};",
+      "",
+      "fn hash_f32(hash: &mut Sha256, row: &[f32]) {",
+      "    let bytes: Vec<_> = row.iter().flat_map(|v| v.to_le_bytes()).collect();",
+      "    hash.update(bytes);",
+      "}",
+      "",
+      "fn main() -> Result<()> {",
+      "    let args: Vec<_> = env::args().collect();",
+      "    let mut gguf = Gguf::open(&args[1])?;",
+      "    gguf.set_expert_cache_capacity(24 << 30)?;",
+      "    gguf.warm_expert_cache()?;",
+      "    let ids = Tokenizer::from_gguf(&gguf)?.encode(&fs::read_to_string(&args[2])?)?;",
+      "    assert_eq!(ids.len(), 4096);",
+      "    let ids_bytes: Vec<_> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();",
+      "    println!(\"input_ids_sha256 {:x}\", Sha256::digest(ids_bytes));",
+      "    let options = DeviceOptions { fast_math: true, direct_experts: Some(true), memory_budget_bytes: 14000 << 20, ..Default::default() };",
+      "    let model = GpuModel::load(Arc::new(gguf), 40960, options)?;",
+      "    let mut state = model.new_sequence()?;",
+      "    let mut output = model.prefill(&mut state, &ids)?;",
+      "    let mut kv = Sha256::new();",
+      "    for layer in 0..48 {",
+      "        let (key, value) = state.read_kv(layer)?;",
+      "        for row in [key, value] { hash_f32(&mut kv, &row); }",
+      "    }",
+      "    let mut logits = Sha256::new();",
+      "    hash_f32(&mut logits, &output.logits);",
+      "    let mut checksum = 0xcbf29ce484222325u64;",
+      "    for _ in 0..64 {",
+      "        let id = greedy(&output.logits)?;",
+      "        checksum = (checksum ^ u64::from(id)).wrapping_mul(0x100000001b3);",
+      "        model.step_into(&mut state, id, &mut output)?;",
+      "        assert_eq!(output.logits.len(), 151936);",
+      "        hash_f32(&mut logits, &output.logits);",
+      "    }",
+      "    println!(\"prefix_kv_sha256 {:x}\\nlogits_sha256 {:x}\\ngreedy_fnv1a64 {checksum}\", kv.finalize(), logits.finalize());",
+      "    Ok(())",
+      "}"
+    ]
+  }
+}

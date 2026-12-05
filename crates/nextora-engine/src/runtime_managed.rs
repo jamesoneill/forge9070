@@ -203,6 +203,10 @@ impl ManagedResources {
             "managed residency supports CPU or resident Vulkan; hybrid remains available in single-model mode"
         );
         ensure!(
+            options.gpu_expert_bank_layers.unwrap_or(0) == 0,
+            "managed residency requires dense models and cannot use GPU expert banks"
+        );
+        ensure!(
             !options.fast_math
                 && options.direct_experts != Some(true)
                 && options.kv_precision == KvPrecision::F32

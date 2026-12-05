@@ -22,6 +22,7 @@ fn pair(target: &str, context: usize) -> (RuntimeModel, Draft) {
             allow_software_vulkan: true,
             fast_math: false,
             direct_experts: None,
+            gpu_expert_bank_layers: None,
             kv_precision: KvPrecision::F32,
             kv_placement: KvPlacement::Gpu,
             kv_ram_mib: None,

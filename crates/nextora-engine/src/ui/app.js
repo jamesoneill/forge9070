@@ -14,6 +14,7 @@
     state.selection = { id: job.model, root: job.directory, trainingContext: job.context_length, architecture: job.architecture };
     $('model-directory').value = job.directory;
     const capabilities = job.native_backends || (job.architecture === 'qwen35' ? ['cpu','hybrid'] : null);
+    if (job.architecture && job.architecture !== 'qwen3moe') $('gpu-expert-bank-layers').value = '';
     if (job.architecture && !['qwen3','qwen3moe'].includes(job.architecture)) {
       $('fast-math').checked=false; $('direct-experts').value=''; $('kv-precision').value='f32';
       $('kv-placement').value='gpu'; $('kv-ram-mib').value='';
@@ -45,11 +46,13 @@
     backend: 'backend', device: 'device', threads: 'worker-threads', ctx: 'ctx', max_tokens: 'max-tokens',
     parallel: 'parallel', max_queued: 'max-queued', queue_timeout_secs: 'queue-timeout',
     vram_mib: 'vram-mib', expert_ram_mib: 'expert-ram-mib',
+    gpu_expert_bank_layers: 'gpu-expert-bank-layers',
     ram_margin_mib: 'ram-margin-mib', expert_warmup: 'expert-warmup', fast_math: 'fast-math', direct_experts: 'direct-experts', kv_precision: 'kv-precision', kv_placement:'kv-placement', kv_ram_mib:'kv-ram-mib',
   };
   const defaults = {
     backend: 'auto', device: null, threads: null, ctx: 8192, max_tokens: 2048, parallel: 1,
     max_queued: 32, queue_timeout_secs: 120, vram_mib: 0,
+    gpu_expert_bank_layers: null,
     expert_ram_mib: null, ram_margin_mib: 4096, expert_warmup: true, fast_math: false, direct_experts: null, kv_precision: 'f32', kv_placement:'gpu', kv_ram_mib:null,
   };
 
@@ -159,6 +162,7 @@
     $('kv-ram-mib').disabled = ['cpu', 'hybrid'].includes(backend) || $('kv-placement').value !== 'ram' || state.applying || !state.connected;
     $('kv-precision').disabled = ['cpu', 'hybrid'].includes(backend) || state.applying || !state.connected;
     $('direct-experts').disabled = ['cpu', 'hybrid'].includes(backend) || state.applying || !state.connected;
+    $('gpu-expert-bank-layers').disabled = $('direct-experts').disabled;
     const adapter = $('device').value === '' ? state.hardware.find(hardwareCompatible) : state.hardware.find(item => String(item.index) === $('device').value);
     $('direct-experts-help').textContent = adapter?.direct_expert_weights_supported === false
       ? 'Automatic uses Packed. Direct requires a compatible graphics card.'
@@ -322,6 +326,7 @@
     for (const [key, id] of Object.entries(fields)) {
       const input = $(id);
       if (key === 'backend') out[key] = input.value;
+      else if (key === 'gpu_expert_bank_layers' && (['cpu','hybrid'].includes(out.backend) || input.value.trim() === '')) continue;
       else if (key === 'direct_experts') {
         if (!['cpu', 'hybrid'].includes(out.backend) && input.value !== '') out[key] = input.value === 'true';
       }
