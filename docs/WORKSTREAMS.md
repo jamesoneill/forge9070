@@ -23,7 +23,7 @@ The first six branches start at main. The reconciliation also includes the origi
 
 ## Experiments and clients
 
-Each of these branches starts at the [initial integration commit](https://github.com/jamesoneill/forge9070/commit/d1e8eb96b1e6d2fcf6f4d3acd5dd96ab025221a0). Compare the branch against that commit to see just its files. The combined branch also includes follow-up error handling in prompt lookup and embeddings.
+Each of these branches starts at the [shared integration base](https://github.com/jamesoneill/forge9070/commit/2805f498f92f45f26b051f29875848d936741048). Compare the branch against that commit to see just its files. The combined branch also includes follow-up error handling in prompt lookup and embeddings.
 
 | Branch | Available for testing | Evidence still needed |
 | --- | --- | --- |
