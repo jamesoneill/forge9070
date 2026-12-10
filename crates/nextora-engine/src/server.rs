@@ -5,6 +5,7 @@ mod decision;
 mod hub;
 mod insight;
 mod progress;
+mod recurrent;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -44,6 +45,9 @@ pub struct ServeArgs {
     /// Experimental Qwen3 CPU cache. Non-F32 formats are opt-in and lossy.
     #[arg(long, value_enum, default_value = "f32")]
     host_kv: crate::host_kv::Format,
+    /// Total Qwen3.5 recurrent checkpoint allowance across all slots, in MiB.
+    #[arg(long, default_value_t = 0)]
+    recurrent_cache_mib: usize,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -231,7 +235,9 @@ impl ServedModel {
         args: &ServeArgs,
         progress: impl Fn(LoadStep),
     ) -> Result<Arc<Self>> {
-        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, 0, false, &progress)?;
+        let bytes = args.recurrent_cache_mib.checked_mul(1024 * 1024)
+            .context("recurrent checkpoint budget overflow")?;
+        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, bytes, false, &progress)?;
         progress(LoadStep::Stage("template", "Preparing the chat template"));
         Self::from_runtime(id, model, args.max_tokens, args.parallel)
     }
@@ -255,24 +261,35 @@ impl ServedModel {
         ensure!(!self.model.is_decision_model(),
             "decision classifiers cannot lease a causal generation cache");
         let mut idle = self.idle.lock().unwrap();
-        let best = idle
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| reusable_prefix(&s.history, s.cache_salt.as_deref(), prompt, cache_salt))
-            .max_by_key(|(_, s)| s.history.len())
-            .map(|(i, _)| i);
-        let cached = best.map(|i| idle.swap_remove(i));
-        let cached = match cached {
-            Some(s) => s,
+        let best = idle.iter().enumerate()
+            .map(|(i, s)| (i, s.reuse_length(prompt, cache_salt)))
+            .filter(|(_, position)| *position > 0)
+            .max_by_key(|(_, position)| *position);
+        let mut restored = 0;
+        let cached = match best {
+            Some((i, position)) => {
+                let mut s = idle.swap_remove(i);
+                if position < s.history.len() {
+                    s.snapshots.restore(&mut s.state, position)?;
+                    s.history.truncate(position);
+                    // No logits are stored in a recurrent checkpoint. At least
+                    // one token is always replayed before sampling.
+                    s.output = Step::default();
+                    restored = position;
+                }
+                s
+            },
             None => match idle.pop() {
                 Some(mut s) => {
                     s.state.reset()?;
                     s.history.clear();
+                    s.snapshots.clear();
                     s.output = Step::default();
                     s
                 }
                 None => CachedSequence {
                     state: self.model.new_sequence()?,
+                    snapshots: recurrent::Snapshots::default(),
                     history: vec![],
                     output: Step::default(),
                     cache_salt: None,
@@ -283,6 +300,8 @@ impl ServedModel {
             owner: self.clone(),
             state: Some(cached.state),
             history: cached.history,
+            snapshots: cached.snapshots,
+            restored,
             output: cached.output,
             cache_salt: cache_salt.map(str::to_owned),
             cacheable: true,
@@ -298,13 +317,28 @@ fn reusable_prefix(
 ) -> bool {
     !history.is_empty() && history_salt == requested_salt && prompt.starts_with(history)
 }
+impl CachedSequence {
+    fn reuse_length(&self, prompt: &[u32], salt: Option<&str>) -> usize {
+        if reusable_prefix(&self.history, self.cache_salt.as_deref(), prompt, salt) {
+            self.history.len()
+        } else if self.cache_salt.as_deref() == salt {
+            self.snapshots.best(&self.history, prompt)
+        } else {
+            0
+        }
+    }
+}
+
 struct CachedSequence {
+    snapshots: recurrent::Snapshots,
     state: RuntimeSequence,
     history: Vec<u32>,
     output: Step,
     cache_salt: Option<String>,
 }
 struct SequenceLease {
+    snapshots: recurrent::Snapshots,
+    restored: usize,
     owner: Arc<ServedModel>,
     state: Option<RuntimeSequence>,
     history: Vec<u32>,
@@ -324,6 +358,7 @@ impl Drop for SequenceLease {
                     return;
                 }
                 idle.push(CachedSequence {
+                    snapshots: if valid { std::mem::take(&mut self.snapshots) } else { Default::default() },
                     state,
                     history: if valid {
                         std::mem::take(&mut self.history)
@@ -385,7 +420,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
     ensure!(args.router_config.is_none() ||
-        (args.host_kv == crate::host_kv::Format::F32),
+        (args.host_kv == crate::host_kv::Format::F32 && args.recurrent_cache_mib == 0),
         "managed routing does not support host compression, prompt lookup or recurrent checkpoint reservations");
     let mut progress = LoadProgress::default();
     progress.begin();
@@ -1062,6 +1097,10 @@ fn generate(
             return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
         }
         lease.history.extend_from_slice(chunk);
+        let plan = loaded.model.host_memory_plan();
+        if plan.recurrent_cache_bytes > 0 {
+            lease.snapshots.record(state, prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
+        }
     }
     let prefill = start.elapsed();
     insight_trace.prefill_finished(prefill);
@@ -1179,7 +1218,9 @@ fn generate(
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
     let decode_seconds = start.elapsed().as_secs_f64();
-    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,"decode_seconds":decode_seconds});
+    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+        "recurrent_restored_tokens":lease.restored,"recurrent_checkpoints":lease.snapshots.len(),
+        "decode_seconds":decode_seconds});
     if disconnected(stream) {
         return Ok(());
     }

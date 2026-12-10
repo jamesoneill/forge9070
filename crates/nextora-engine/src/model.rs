@@ -274,6 +274,17 @@ impl Sequence {
         }
     }
 
+    pub(crate) fn qwen35_state(&self) -> Option<&Qwen35State> {
+        self.qwen35.as_ref()
+    }
+
+    pub(crate) fn restore_recurrent(&mut self, saved: &crate::qwen35::Checkpoint) -> Result<()> {
+        let state = self.qwen35.as_mut().context("no recurrent Qwen35 sequence")?;
+        state.restore_from(saved)?;
+        self.position = state.position();
+        Ok(())
+    }
+
     /// The initialized cache prefix: token-major, then KV head, then coordinate.
     pub fn kv(&self, layer: usize) -> Option<(&[f32], &[f32])> {
         if self.inkling.is_some() { return None; } // Ring buffers have no contiguous full prefix.
