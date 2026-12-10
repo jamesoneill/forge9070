@@ -1,11 +1,14 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod compaction;
+mod anthropic;
 mod control;
+mod embeddings;
 mod decision;
 mod hub;
 mod insight;
 mod progress;
 mod recurrent;
+mod lookup;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -48,6 +51,12 @@ pub struct ServeArgs {
     /// Total Qwen3.5 recurrent checkpoint allowance across all slots, in MiB.
     #[arg(long, default_value_t = 0)]
     recurrent_cache_mib: usize,
+    /// Try bounded, verified prompt repeats on idle greedy Qwen3 requests.
+    #[arg(long, default_value_t = false)]
+    prompt_lookup: bool,
+    /// Offer single-string last-token Qwen3 embeddings at /v1/embeddings.
+    #[arg(long, default_value_t = false)]
+    hidden_embeddings: bool,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -237,7 +246,7 @@ impl ServedModel {
     ) -> Result<Arc<Self>> {
         let bytes = args.recurrent_cache_mib.checked_mul(1024 * 1024)
             .context("recurrent checkpoint budget overflow")?;
-        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, bytes, false, &progress)?;
+        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, bytes, args.prompt_lookup, &progress)?;
         progress(LoadStep::Stage("template", "Preparing the chat template"));
         Self::from_runtime(id, model, args.max_tokens, args.parallel)
     }
@@ -420,7 +429,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
     ensure!(args.router_config.is_none() ||
-        (args.host_kv == crate::host_kv::Format::F32 && args.recurrent_cache_mib == 0),
+        (args.host_kv == crate::host_kv::Format::F32 && args.recurrent_cache_mib == 0 && !args.prompt_lookup),
         "managed routing does not support host compression, prompt lookup or recurrent checkpoint reservations");
     let mut progress = LoadProgress::default();
     progress.begin();
@@ -791,6 +800,8 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
         return Ok(());
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/embeddings") if server.args.hidden_embeddings =>
+            embeddings::handle(server, stream, &request.body),
         ("POST", "/api/router/decide") => decision::preview(server, stream, &request),
         ("GET", "/health") => {
             let ready = server.router.is_some() || server.loaded.read().unwrap().is_some();
@@ -831,7 +842,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }),
             )
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/api/context") => {
+        ("POST", "/v1/chat/completions") | ("POST", "/api/context") | ("POST", "/v1/messages") => {
             if !request
                 .content_type
                 .split(';')
@@ -848,6 +859,12 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
+            let raw = if request.path == "/v1/messages" {
+                match anthropic::to_chat(&raw) {
+                    Ok(converted) => converted,
+                    Err(error) => return json_response(stream, 400, &error_value(&error.to_string())),
+                }
+            } else { raw };
             let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
             // Validate the strict protocol before an invalid request can cause a
             // cold load. Model-specific defaults/limits are checked again below.
@@ -1008,7 +1025,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
             };
             let pool = Arc::clone(&server.pool.read().unwrap());
             pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
-                routed.as_ref().map(|r| &r.route)))
+                routed.as_ref().map(|r| &r.route), request.path == "/v1/messages"))
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
@@ -1076,6 +1093,7 @@ fn generate(
     request: &ChatRequest,
     prompt: &[u32],
     routing: Option<&Value>,
+    anthropic: bool,
 ) -> Result<()> {
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
@@ -1109,22 +1127,28 @@ fn generate(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
         )?;
-        let mut first = chunk(
+        if anthropic {
+            anthropic::start(stream, &id, &loaded.id, prompt.len())?;
+        } else {
+            let mut first = chunk(
                 &id,
                 created,
                 &loaded.id,
                 json!({"role":"assistant","content":""}),
                 None,
             );
-        if let Some(route) = routing { first["routing"] = route.clone(); }
-        sse(stream, &first)?;
+            if let Some(route) = routing { first["routing"] = route.clone(); }
+            sse(stream, &first)?;
+        }
     }
     // A greedy chat never consults prompt frequencies. Avoid rebuilding a
     // histogram of a potentially very large cached coding prompt.
     let mut sampler = (!request.is_plain_greedy()).then(|| Sampler::new(request.seed, prompt));
+    let mut lookup = lookup::Verifier::new(&loaded.model, server.args.prompt_lookup && sampler.is_none());
     let mut tokens = Vec::with_capacity(request.max_tokens);
     let mut text = String::new();
     let mut finish = "length";
+    let mut matched_stop = None;
     let mut emitted = 0usize;
     let start = Instant::now();
     let mut decode_token = loaded.model.tokenizer.stream_decoder();
@@ -1174,21 +1198,18 @@ fn generate(
                     end -= 1;
                 }
                 if end > emitted {
-                    sse(
-                        stream,
-                        &chunk(
-                            &id,
-                            created,
-                            &loaded.id,
-                            json!({"content":&text[emitted..end]}),
-                            None,
-                        ),
-                    )?;
+                    let delta = &text[emitted..end];
+                    if anthropic {
+                        anthropic::text_delta(stream, emitted == 0, delta)?;
+                    } else {
+                        sse(stream, &chunk(&id, created, &loaded.id, json!({"content":delta}), None))?;
+                    }
                     emitted = end;
                 }
             }
             if n + 1 < request.max_tokens {
-                if let Err(e) = loaded.model.step_into(state, token, output) {
+                if let Err(e) = lookup.advance(&server.admission, &loaded.model, state, output,
+                    &lease.history, token, request.max_tokens - n - 1) {
                     lease.cacheable = false;
                     return Err(e);
                 }
@@ -1203,13 +1224,20 @@ fn generate(
             "incremental decoder changed an emitted prefix"
         );
         text = completed;
-        if let Some(at) = request.stops.iter().filter_map(|s| text.find(s)).min() {
+        if let Some((at, stop)) = request.stops.iter()
+            .filter_map(|s| text.find(s).map(|at| (at, s.as_str())))
+            .min_by_key(|(at, _)| *at)
+        {
             text.truncate(at);
+            matched_stop = Some(stop);
             finish = "stop";
         }
         Ok(())
     })();
     if let Err(e) = run {
+        if request.stream && anthropic {
+            return anthropic::error(stream, "native generation failed");
+        }
         if request.stream {
             sse(stream, &error_value(&format!("generation failed: {e}")))?;
             write!(stream, "data: [DONE]\n\n")?;
@@ -1217,9 +1245,17 @@ fn generate(
         }
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
+    // A stop sequence or EOS can end decoding before all accepted rows are
+    // consumed. Expose only the history that the ordinary decoder committed.
+    if !lookup.is_empty() && state.position() > lease.history.len() {
+        lease.cacheable = false;
+        loaded.model.rewind_speculative(state, lease.history.len())?;
+        lease.cacheable = true;
+    }
     let decode_seconds = start.elapsed().as_secs_f64();
     let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
         "recurrent_restored_tokens":lease.restored,"recurrent_checkpoints":lease.snapshots.len(),
+        "prompt_lookup":lookup.report(),
         "decode_seconds":decode_seconds});
     if disconnected(stream) {
         return Ok(());
@@ -1227,6 +1263,9 @@ fn generate(
     let message = match parse_output(&text, request, &id) {
         Ok(m) => m,
         Err(e) => {
+            if request.stream && anthropic {
+                return anthropic::error(stream, "invalid generated response");
+            }
             if request.stream {
                 sse(stream, &error_value(&e.to_string()))?;
                 write!(stream, "data: [DONE]\n\n")?;
@@ -1240,7 +1279,7 @@ fn generate(
     }
     insight_trace.complete(tokens.len(), decode_seconds);
     let usage = json!({"prompt_tokens":prompt.len(),"completion_tokens":tokens.len(),"total_tokens":prompt.len()+tokens.len(),"prompt_tokens_details":{"cached_tokens":cached_prompt_tokens}});
-    if request.stream {
+    if request.stream && !anthropic {
         if let Some(reasoning) = message.get("reasoning_content") {
             sse(
                 stream,
@@ -1296,7 +1335,21 @@ fn generate(
     } else {
         let mut response = json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings});
         if let Some(route) = routing { response["routing"] = route.clone(); }
-        json_response(stream, 200, &response)
+        if anthropic {
+            match anthropic::from_chat(&response, matched_stop) {
+                Ok(message) if request.stream => {
+                    let Some(prefix) = text.get(..emitted) else {
+                        return anthropic::error(stream, "invalid emitted prefix");
+                    };
+                    anthropic::finish(stream, &message, prefix)
+                }
+                Ok(message) => json_response(stream, 200, &message),
+                Err(_) if request.stream => anthropic::error(stream, "response conversion failed"),
+                Err(error) => json_response(stream, 503, &error_value(&format!("Anthropic response conversion: {error}"))),
+            }
+        } else {
+            json_response(stream, 200, &response)
+        }
     }
 }
 
