@@ -2,6 +2,7 @@
 """Offline evidence-contract tests, not GPU performance measurements."""
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -138,6 +139,7 @@ class EvidenceTests(unittest.TestCase):
                 "rocm:prefill:1","rocm:decode:1","rocm:prefill:2","rocm:decode:2",
                 "vulkan:prefill:2","vulkan:decode:2"])
         self.assertNotIn("private prompt text",output.read_text())
+        self.assertEqual(report["prompt_sha256"], hashlib.sha256(b"private prompt text").hexdigest())
         self.assertIsNone(report["native_vs_llama_rate_ratio"])
         self.assertTrue(all(c["eligible"] for c in report["external_comparison"]))
         self.assertEqual(len(report["model"]["shards"][0]["sha256"]),64)
