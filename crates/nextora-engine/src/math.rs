@@ -163,10 +163,7 @@ pub fn softmax_in_place(values: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-/// Causal attention for the current token. KV is token-major, then head, then
-/// coordinate. `tokens` includes the just-appended current key/value. Only that
-/// prefix is read, so capacity reserved for future tokens cannot affect output.
-pub fn attention(
+fn attention_geometry(
     query: &[f32],
     keys: &[f32],
     values: &[f32],
@@ -174,9 +171,8 @@ pub fn attention(
     query_heads: usize,
     kv_heads: usize,
     head_dim: usize,
-    scores: &mut Vec<f32>,
-    out: &mut [f32],
-) -> Result<()> {
+    out: &[f32],
+) -> Result<usize> {
     ensure!(
         tokens > 0
             && query_heads > 0
@@ -201,6 +197,26 @@ pub fn attention(
             && values.len() == kv_len,
         "attention: inconsistent cache/query dimensions"
     );
+    Ok(kv_width)
+}
+
+/// Causal attention for the current token. KV is token-major, then head, then
+/// coordinate. `tokens` includes the just-appended current key/value. Only that
+/// prefix is read, so capacity reserved for future tokens cannot affect output.
+pub fn attention(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    tokens: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scores: &mut Vec<f32>,
+    out: &mut [f32],
+) -> Result<()> {
+    let kv_width = attention_geometry(
+        query, keys, values, tokens, query_heads, kv_heads, head_dim, out,
+    )?;
     scores.resize(tokens, 0.0);
     let scale = (head_dim as f32).sqrt().recip();
     let group = query_heads / kv_heads;
@@ -227,6 +243,112 @@ pub fn attention(
         }
     }
     finite(out, "attention output")
+}
+
+// Bound the entire multi-head scratch allocation to 1 MiB per sequence.
+// Callers with an exact one-row reservation (e.g. MTP) use attention directly.
+const GROUPED_SCORES: usize = (1 << 20) / std::mem::size_of::<f32>();
+
+/// Scan a token's K and V coordinates once per tile of sibling query heads.
+/// Only independent heads are interleaved. Each reduction keeps scalar order.
+pub(crate) fn grouped_attention(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    tokens: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scores: &mut Vec<f32>,
+    out: &mut [f32],
+) -> Result<()> {
+    if query_heads <= kv_heads || tokens > GROUPED_SCORES / 2 {
+        return attention(
+            query, keys, values, tokens, query_heads, kv_heads, head_dim, scores, out,
+        );
+    }
+    let kv_width = attention_geometry(
+        query, keys, values, tokens, query_heads, kv_heads, head_dim, out,
+    )?;
+    let group = query_heads / kv_heads;
+    let lanes = if group >= 4 && tokens <= GROUPED_SCORES / 4 { 4 } else { 2 };
+    let needed = lanes * tokens;
+    if scores.capacity() < needed {
+        // Grow geometrically without Vec's capacity doubling past the ceiling.
+        let extra = needed.next_power_of_two() - scores.len();
+        if scores.try_reserve_exact(extra).is_err() {
+            return attention(
+                query, keys, values, tokens, query_heads, kv_heads, head_dim, scores, out,
+            );
+        }
+    }
+    scores.resize(needed, 0.0);
+    let scale = (head_dim as f32).sqrt().recip();
+    for kv_head in 0..kv_heads {
+        let start = kv_head * head_dim;
+        let mut head = kv_head * group;
+        let end = head + group;
+        while head < end {
+            // Never carry a partial tile across a KV-head boundary.
+            let count = match (end - head).min(lanes) {
+                4 => 4,
+                2 | 3 => 2,
+                _ => 1,
+            };
+            let tile = head * head_dim..(head + count) * head_dim;
+            let q = &query[tile.clone()];
+            let dest = &mut out[tile];
+            let weights = &mut scores[..count * tokens];
+            let k = &keys[start..];
+            let v = &values[start..];
+            match count {
+                4 => attention_tile::<4>(q, k, v, kv_width, head_dim, scale, weights, dest)?,
+                2 => attention_tile::<2>(q, k, v, kv_width, head_dim, scale, weights, dest)?,
+                _ => attention_tile::<1>(q, k, v, kv_width, head_dim, scale, weights, dest)?,
+            }
+            head += count;
+        }
+    }
+    finite(out, "attention output")
+}
+
+fn attention_tile<const N: usize>(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    stride: usize,
+    dim: usize,
+    scale: f32,
+    weights: &mut [f32],
+    out: &mut [f32],
+) -> Result<()> {
+    let tokens = weights.len() / N;
+    // Slices begin at this KV head. The final strided chunk can be shorter
+    // than stride, but always contains this head's complete row.
+    for (position, key) in keys.chunks(stride).enumerate() {
+        let mut dot = [-0.0f32; N];
+        for (i, &k) in key[..dim].iter().enumerate() {
+            for lane in 0..N {
+                dot[lane] += query[lane * dim + i] * k;
+            }
+        }
+        for lane in 0..N {
+            weights[lane * tokens + position] = dot[lane] * scale;
+        }
+    }
+    for row in weights.chunks_exact_mut(tokens) {
+        softmax_in_place(row)?;
+    }
+    out.fill(0.0);
+    for (position, value) in values.chunks(stride).enumerate() {
+        let w: [f32; N] = std::array::from_fn(|lane| weights[lane * tokens + position]);
+        for (i, &v) in value[..dim].iter().enumerate() {
+            for lane in 0..N {
+                out[lane * dim + i] += w[lane] * v;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the gate vector with SiLU(gate) * up, retaining the same allocation.
@@ -396,6 +518,78 @@ mod tests {
         )
         .unwrap();
         close(&out, &[20.0, 20.0, 200.0, 200.0]);
+    }
+
+    #[test]
+    fn grouped_attention_matches_scalar_bits_across_tiles_and_context_limits() {
+        let samples = |len: usize, stride: usize| {
+            (0..len)
+                .map(|i| ((i * stride % 211) as f32 - 105.0) / 59.0)
+                .collect::<Vec<_>>()
+        };
+        let mut scratch = Vec::new();
+        for (tokens, group, kv, dim, rows) in [
+            (1, 1, 3, 7, 1),
+            (3, 2, 3, 17, 2),
+            (23, 3, 2, 31, 2),
+            (19, 4, 3, 128, 4),
+            (11, 5, 2, 9, 4),
+            (17, 6, 2, 32, 4),
+            (12, 7, 3, 7, 4),
+            (257, 8, 1, 64, 4),
+            (GROUPED_SCORES / 4, 4, 1, 1, 4),
+            (GROUPED_SCORES / 4 + 1, 4, 1, 1, 2),
+            (GROUPED_SCORES / 2, 2, 1, 1, 2),
+            (GROUPED_SCORES / 2 + 1, 2, 1, 1, 1),
+            (9, 5, 3, 3, 4),
+        ] {
+            let heads = group * kv;
+            let query = samples(heads * dim, 37);
+            let keys = samples(tokens * kv * dim, 79);
+            let values = samples(keys.len(), 107);
+            let mut expected = vec![0.0; query.len()];
+            let mut actual = vec![f32::NAN; query.len()];
+            attention(
+                &query, &keys, &values, tokens, heads, kv, dim, &mut vec![], &mut expected,
+            ).unwrap();
+            scratch.fill(f32::NAN);
+            grouped_attention(
+                &query, &keys, &values, tokens, heads, kv, dim, &mut scratch, &mut actual,
+            ).unwrap();
+            assert_eq!(scratch.len(), rows * tokens);
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.to_bits(), b.to_bits(), "tokens={tokens}, group={group}");
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_attention_checks_shape_and_all_lanes() {
+        let mut scratch = Vec::new();
+        for (tokens, heads, kv, dim) in [
+            (0, 4, 1, 1),
+            (1, 4, 0, 1),
+            (1, 4, 1, 0),
+            (1, 4, 3, 1),
+            (2, 4, 1, 1),
+            (1, usize::MAX, 1, 2),
+            (usize::MAX, 4, 2, 1),
+        ] {
+            assert!(grouped_attention(
+                &[1.0; 4], &[1.0], &[1.0], tokens, heads, kv, dim, &mut scratch, &mut [0.0; 4],
+            ).is_err());
+        }
+        assert!(scratch.is_empty());
+        for lane in 0..7 {
+            let mut query = [1.0; 7];
+            query[lane] = f32::INFINITY;
+            assert!(grouped_attention(
+                &query, &[1.0], &[1.0], 1, 7, 1, 1, &mut scratch, &mut [0.0; 7],
+            ).is_err());
+        }
+        assert!(grouped_attention(
+            &[1.0; 4], &[1.0], &[f32::NAN], 1, 4, 1, 1, &mut scratch, &mut [0.0; 4],
+        ).is_err());
     }
 
     #[test]

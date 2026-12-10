@@ -1229,7 +1229,7 @@ impl Model {
             math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             kv.keys.extend_from_slice(&s.key);
             kv.values.extend_from_slice(&s.value);
-            math::attention(
+            math::grouped_attention(
                 &s.query,
                 &kv.keys,
                 &kv.values,
