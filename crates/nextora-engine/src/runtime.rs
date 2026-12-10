@@ -415,6 +415,20 @@ impl RuntimeModel {
         options: &BackendArgs,
         progress: impl Fn(LoadStep),
     ) -> Result<Self> {
+        Self::load_cached(path, context, options, crate::host_kv::Format::F32, 0, false, progress)
+    }
+
+    pub(crate) fn load_cached(
+        path: &Path,
+        context: usize,
+        options: &BackendArgs,
+        host_kv: crate::host_kv::Format,
+        recurrent_cache_bytes: usize,
+        prompt_lookup: bool,
+        progress: impl Fn(LoadStep),
+    ) -> Result<Self> {
+        ensure!(host_kv == crate::host_kv::Format::F32 || options.selected()? == Backend::Cpu,
+            "--host-kv q8/q4/q3 requires explicit --backend cpu");
         // Reject invalid GGUF and unsupported tokenizer metadata before probing
         // drivers or allocating any Vulkan resources. This also prevents an
         // unnecessary hardware probe on CPU-only hosts with an invalid model.
@@ -457,7 +471,12 @@ impl RuntimeModel {
             "planning",
             "Planning RAM, expert storage and sequence state",
         ));
-        let mut host_plan = crate::memory::plan_with_kv(
+        if prompt_lookup {
+            ensure!(g.meta.get("general.architecture").and_then(|v| v.as_str())
+                .is_some_and(|a| matches!(a, "qwen3" | "qwen3moe")),
+                "--prompt-lookup applies only to Qwen3 and Qwen3 MoE");
+        }
+        let mut host_plan = crate::memory::plan_host_cache(
             &g,
             context,
             options.state_slots,
@@ -468,9 +487,14 @@ impl RuntimeModel {
                 Some(0)
             },
             options.ram_margin_mib,
+            crate::memory::available_memory()?,
             options.kv_precision,
             options.kv_placement,
             options.kv_ram_mib,
+            host_kv,
+            recurrent_cache_bytes,
+            // Target rows and device readback each use at most 4 MiB.
+            if prompt_lookup { 2 * crate::speculative::SERVE_ROW_LIMIT } else { 0 },
         )?;
         if backend == Backend::Vulkan {
             host_plan.apply_vulkan_budget(&g, &mut resolved.device)?;
@@ -607,7 +631,7 @@ impl RuntimeModel {
         let lease = self.managed.as_ref().map(|reservation| reservation.lease()).transpose()?;
         let state = match &self.execution {
             Execution::Cpu(m) | Execution::Hybrid { model: m, .. } => {
-                RuntimeSequence::Cpu(m.new_sequence())
+                RuntimeSequence::Cpu(m.sequence_with_format(self.host_plan.host_kv_format))
             }
             Execution::Vulkan(m) => RuntimeSequence::Vulkan(m.new_sequence()?),
         };
@@ -775,7 +799,8 @@ impl RuntimeModel {
             "future_ram_reserve_bytes":self.future_ram_reserve_bytes(),
             "model_load_timings_ms":self.load_timings_ms,
             "execution":execution,"mapped_weight_bytes":self.source.mapped_bytes(),"shards":self.source.shard_paths(),
-            "expert_cache":self.source.expert_cache_stats().map(|s|serde_json::to_value(s).unwrap_or_default()).unwrap_or_else(|e|serde_json::json!({"error":e.to_string()})),"kv_precision":execution["memory"]["kv_precision"].as_str().unwrap_or("F32")})
+            "expert_cache":self.source.expert_cache_stats().map(|s|serde_json::to_value(s).unwrap_or_default()).unwrap_or_else(|e|serde_json::json!({"error":e.to_string()})),"kv_precision":execution["memory"]["kv_precision"].as_str()
+                .map(str::to_owned).unwrap_or_else(|| self.host_plan.host_kv_format.name().to_ascii_uppercase())})
     }
 }
 

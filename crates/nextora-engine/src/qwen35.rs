@@ -186,6 +186,8 @@ impl Qwen35State {
         self.position
     }
     pub fn reset(&mut self) {
+        // Invalidate old snapshots even if a new history later reaches the same length.
+        self.sequence = Arc::new(());
         self.position = 0;
         for layer in &mut self.layers {
             match layer {
@@ -214,6 +216,22 @@ impl Qwen35State {
             _ => None,
         }
     }
+    /// Bytes held by a snapshot, including the layer table and both recurrent
+    /// arrays. Attention is retained in-place and only truncated on restore.
+    pub(crate) fn checkpoint_bytes(&self) -> Option<usize> {
+        let mut size = std::mem::size_of::<Checkpoint>()
+            .checked_add(self.layers.len().checked_mul(std::mem::size_of::<Option<Recurrent>>())?)?;
+        let mut found = false;
+        for layer in &self.layers {
+            if let LayerState::Delta { current, .. } = layer {
+                let count = current.convolution.len().checked_add(current.matrix.len())?;
+                size = size.checked_add(count.checked_mul(std::mem::size_of::<f32>())?)?;
+                found = true;
+            }
+        }
+        found.then_some(size)
+    }
+
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             sequence: Arc::clone(&self.sequence),
@@ -1441,6 +1459,9 @@ mod tests {
         model.step(&mut state, 19, true, &mut out).unwrap();
         state.restore_from(&old).unwrap();
         assert_eq!(state.position(), 2);
+        state.reset();
+        model.prefill(&mut state, &[3, 8], &mut out).unwrap();
+        assert!(state.restore_from(&old).is_err());
     }
 
     #[test]

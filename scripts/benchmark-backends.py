@@ -89,10 +89,11 @@ def save_new_report(path, report):
 
 
 def run_json(command, timeout, input_text=None):
-    result = subprocess.run(command, input=input_text, text=True, encoding="utf-8",
+    # Binary stdin preserves the same UTF-8 bytes on Windows and Linux.
+    result = subprocess.run(command, input=input_text.encode("utf-8") if input_text is not None else None,
                             capture_output=True, timeout=timeout, check=False)
     require(result.returncode == 0,
-            Path(command[0]).name + " failed: " + result.stderr[-3000:])
+            Path(command[0]).name + " failed: " + result.stderr[-3000:].decode("utf-8", errors="replace"))
     require(len(result.stdout) <= 16 * 1024 * 1024, "oversized benchmark response")
     def reject_constant(value):
         raise ValueError("non-finite JSON constant " + value)
@@ -268,6 +269,7 @@ def main(argv=None):
               "pretrained_quality_verified": False, "prompt_text_exported": False, "no_telemetry_upload": True}
     prompt_tokens = args.prompt_tokens
     if args.nextora:
+        report["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         command = [str(binaries["nextora"]), "bench", "--model", str(model), "--backend", args.nextora_backend,
                    "--prompt", "-", "--ctx", str(args.ctx), "--decode-steps", str(args.decode_steps),
                    "--threads", str(args.threads), "--reps", str(args.reps), "--warmup", "1", "--requests", "1"]

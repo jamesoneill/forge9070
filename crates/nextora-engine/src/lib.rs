@@ -17,6 +17,7 @@ mod tdecision_header_tests;
 pub mod context;
 pub mod context_compaction;
 pub mod gguf;
+mod host_kv;
 pub mod insight;
 pub mod inkling_plan;
 pub mod inkling;

@@ -1,0 +1,48 @@
+#version 450
+// Candidate for resident.rs residual addition (7) then FFN RMS norm (1).
+// Bind non-overlapping storage. Update residual in place, preserving it
+// for the following skip connection. Independent rows share learned weights.
+// Dispatch (min(rows, active_group_budget),1,1), budget >= 1.
+// Caller must reject zero widths, invalid epsilon, 32-bit index overflow
+// and out-of-range bindings. Clear status and barrier before consumers.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Weight { float weight[]; };
+layout(set=0,binding=1,std430) buffer Residual { float residual[]; };
+layout(set=0,binding=2,std430) readonly buffer Update { float delta[]; };
+layout(set=0,binding=3,std430) writeonly buffer Output { float normalized[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Parameters {
+    uint op; uint width; uint rows; uint n2;
+    uint n3; uint n4; uint n5; uint n6;
+    float epsilon;
+} p;
+shared float squares[128];
+float checked(float x) {
+    if(isinf(x)||isnan(x)) atomicOr(status[0],1u);
+    return x;
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    // Keep each workgroup resident across its assigned independent rows.
+    for(uint row=gl_WorkGroupID.x;row<p.rows;row+=gl_NumWorkGroups.x) {
+        uint start=row*p.width;
+        float total=0.0;
+        for(uint i=lane;i<p.width;i+=128u) {
+            precise float sum=checked(residual[start+i]+delta[start+i]);
+            residual[start+i]=sum;
+            total+=sum*sum;
+        }
+        squares[lane]=total;
+        barrier();
+        for(uint d=64u;d>0u;d>>=1u) {
+            if(lane<d)squares[lane]+=squares[lane+d];
+            barrier();
+        }
+        float inv=checked(inversesqrt(checked(squares[0])/float(p.width)+p.epsilon));
+        // Each lane revisits only its own residual writes.
+        for(uint i=lane;i<p.width;i+=128u)
+            normalized[start+i]=checked(residual[start+i]*inv*weight[i]);
+        // Do not recycle scratch until every lane has consumed squares[0].
+        barrier();
+    }
+}

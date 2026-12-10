@@ -47,12 +47,28 @@ jobs:
           python scripts/validate-native-api.py --help
           python scripts/validate-context-compaction.py --help
           python scripts/validate-dr-tulu2.py --help
+          python scripts/validate-anthropic-api.py --help
+          python scripts/benchmark-qwen4.py --help
+          python scripts/test-benchmark-qwen4.py
+          python scripts/test-benchmark-conversations.py
+          python scripts/test-benchmark-host-kv.py
+          python scripts/validate-native-replay.py --help
           python scripts/validate-native-ui.py --help
           python scripts/validate-native-gpu-api.py --help
           python scripts/benchmark-concurrency.py --help
           python scripts/test-benchmark-concurrency.py
           python scripts/benchmark-backends.py --help
           python scripts/test-benchmark-backends.py
+          python scripts/test-auto-summary.py
+          python scripts/test-compare-radeon-hosts.py
+          python scripts/test-dflash2-check.py
+          python scripts/test-evaluate-embeddings.py
+          python scripts/test-iq4-pair.py
+          python scripts/test-overlap-upload.py
+          python scripts/test-q3-kv.py
+          python scripts/test-qwen4-geometry.py
+          python scripts/test-residual-rms.py
+          python scripts/test-session-journal.py
       - name: Reproduce the MiniCPM5 fixture
         run: python scripts/make_minicpm5_fixture.py tests/fixtures/tiny-minicpm5.gguf --check
       - name: Reproduce Qwen35 target and trained-head MTP scalar fixtures
@@ -93,6 +109,11 @@ jobs:
             crates/nextora-engine/shaders/sparse_attention.comp \
             -o artifacts/nextora-sparse-attention.spv
           spirv-val --target-env vulkan1.1 artifacts/nextora-sparse-attention.spv
+          for shader in crates/nextora-engine/shaders/experimental/*.comp; do
+            module="artifacts/$(basename "$shader" .comp).spv"
+            glslangValidator -V --target-env vulkan1.1 "$shader" -o "$module"
+            spirv-val --target-env vulkan1.1 "$module"
+          done
           for module in crates/nextora-engine/src/vulkan/*.spv; do
             spirv-val --target-env vulkan1.1 "$module"
           done
@@ -146,6 +167,12 @@ jobs:
         run: python scripts/validate-context-compaction.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-context-compaction.json
       - name: Check pinned DR-Tulu2 research tool protocol
         run: python scripts/validate-dr-tulu2.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-dr-tulu2.json
+      - name: Validate bounded replay, embeddings and verified prompt lookup
+        run: python scripts/validate-native-replay.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-replay.json
+      - name: Check occupied context and cache formats on the CPU
+        run: python scripts/benchmark-host-kv.py --binary target/release/${{ matrix.executable }} --model tests/fixtures/tiny-qwen3moe.gguf --contexts 16 --decode-steps 4 --reps 1 --warmup 1 --output artifacts/ci-host-kv.json
+      - name: Validate Anthropic Messages subset against synthetic native inference
+        run: python scripts/validate-anthropic-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-anthropic.json
       - name: Check on-demand model routing and eviction
         run: python scripts/validate-native-router.py --binary target/release/${{ matrix.executable }} --backend cpu --output artifacts/ci-router-cpu.json
       - name: Check native decision routing and fallback
