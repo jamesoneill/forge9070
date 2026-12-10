@@ -1,5 +1,6 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod compaction;
+mod anthropic;
 mod control;
 mod decision;
 mod hub;
@@ -790,7 +791,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }),
             )
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/api/context") => {
+        ("POST", "/v1/chat/completions") | ("POST", "/api/context") | ("POST", "/v1/messages") => {
             if !request
                 .content_type
                 .split(';')
@@ -807,6 +808,12 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
+            let raw = if request.path == "/v1/messages" {
+                match anthropic::to_chat(&raw) {
+                    Ok(converted) => converted,
+                    Err(error) => return json_response(stream, 400, &error_value(&error.to_string())),
+                }
+            } else { raw };
             let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
             // Validate the strict protocol before an invalid request can cause a
             // cold load. Model-specific defaults/limits are checked again below.
@@ -967,7 +974,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
             };
             let pool = Arc::clone(&server.pool.read().unwrap());
             pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
-                routed.as_ref().map(|r| &r.route)))
+                routed.as_ref().map(|r| &r.route), request.path == "/v1/messages"))
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
@@ -1035,6 +1042,7 @@ fn generate(
     request: &ChatRequest,
     prompt: &[u32],
     routing: Option<&Value>,
+    anthropic: bool,
 ) -> Result<()> {
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
@@ -1249,7 +1257,14 @@ fn generate(
     } else {
         let mut response = json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings});
         if let Some(route) = routing { response["routing"] = route.clone(); }
-        json_response(stream, 200, &response)
+        if anthropic {
+            match anthropic::from_chat(&response) {
+                Ok(message) => json_response(stream, 200, &message),
+                Err(error) => json_response(stream, 503, &error_value(&format!("Anthropic response conversion: {error}"))),
+            }
+        } else {
+            json_response(stream, 200, &response)
+        }
     }
 }
 

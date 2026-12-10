@@ -47,6 +47,8 @@ jobs:
           python scripts/validate-native-api.py --help
           python scripts/validate-context-compaction.py --help
           python scripts/validate-dr-tulu2.py --help
+          python scripts/validate-anthropic-api.py --help
+          python scripts/benchmark-qwen4.py --help
           python scripts/validate-native-ui.py --help
           python scripts/validate-native-gpu-api.py --help
           python scripts/benchmark-concurrency.py --help
@@ -146,6 +148,8 @@ jobs:
         run: python scripts/validate-context-compaction.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-context-compaction.json
       - name: Check pinned DR-Tulu2 research tool protocol
         run: python scripts/validate-dr-tulu2.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-dr-tulu2.json
+      - name: Validate Anthropic Messages subset against synthetic native inference
+        run: python scripts/validate-anthropic-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-anthropic.json
       - name: Check on-demand model routing and eviction
         run: python scripts/validate-native-router.py --binary target/release/${{ matrix.executable }} --backend cpu --output artifacts/ci-router-cpu.json
       - name: Check native decision routing and fallback
