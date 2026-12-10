@@ -43,6 +43,7 @@ pub(super) fn handle(server: &Arc<Server>, stream: &mut TcpStream, body: &[u8]) 
     } else {
         let gate = server.admission.state.lock().unwrap();
         if gate.changing {
+            drop(gate);
             return json_response(stream, 503, &error_value("service configuration is changing"));
         }
         let selected = server.loaded.read().unwrap().clone();
