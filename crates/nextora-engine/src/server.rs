@@ -5,6 +5,7 @@ mod decision;
 mod hub;
 mod insight;
 mod progress;
+mod lookup;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -44,6 +45,9 @@ pub struct ServeArgs {
     /// Experimental Qwen3 CPU cache. Non-F32 formats are opt-in and lossy.
     #[arg(long, value_enum, default_value = "f32")]
     host_kv: crate::host_kv::Format,
+    /// Try bounded, verified prompt repeats on idle greedy Qwen3 requests.
+    #[arg(long, default_value_t = false)]
+    prompt_lookup: bool,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -231,7 +235,7 @@ impl ServedModel {
         args: &ServeArgs,
         progress: impl Fn(LoadStep),
     ) -> Result<Arc<Self>> {
-        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, 0, false, &progress)?;
+        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, 0, args.prompt_lookup, &progress)?;
         progress(LoadStep::Stage("template", "Preparing the chat template"));
         Self::from_runtime(id, model, args.max_tokens, args.parallel)
     }
@@ -385,7 +389,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
     ensure!(args.router_config.is_none() ||
-        (args.host_kv == crate::host_kv::Format::F32),
+        (args.host_kv == crate::host_kv::Format::F32 && !args.prompt_lookup),
         "managed routing does not support host compression, prompt lookup or recurrent checkpoint reservations");
     let mut progress = LoadProgress::default();
     progress.begin();
@@ -1083,6 +1087,7 @@ fn generate(
     // A greedy chat never consults prompt frequencies. Avoid rebuilding a
     // histogram of a potentially very large cached coding prompt.
     let mut sampler = (!request.is_plain_greedy()).then(|| Sampler::new(request.seed, prompt));
+    let mut lookup = lookup::Verifier::new(&loaded.model, server.args.prompt_lookup && sampler.is_none());
     let mut tokens = Vec::with_capacity(request.max_tokens);
     let mut text = String::new();
     let mut finish = "length";
@@ -1149,7 +1154,8 @@ fn generate(
                 }
             }
             if n + 1 < request.max_tokens {
-                if let Err(e) = loaded.model.step_into(state, token, output) {
+                if let Err(e) = lookup.advance(&server.admission, &loaded.model, state, output,
+                    &lease.history, token, request.max_tokens - n - 1) {
                     lease.cacheable = false;
                     return Err(e);
                 }
@@ -1178,8 +1184,17 @@ fn generate(
         }
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
+    // A stop sequence or EOS can end decoding before all accepted rows are
+    // consumed. Expose only the history that the ordinary decoder committed.
+    if !lookup.is_empty() && state.position() > lease.history.len() {
+        lease.cacheable = false;
+        loaded.model.rewind_speculative(state, lease.history.len())?;
+        lease.cacheable = true;
+    }
     let decode_seconds = start.elapsed().as_secs_f64();
-    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,"decode_seconds":decode_seconds});
+    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+        "prompt_lookup":lookup.report(),
+        "decode_seconds":decode_seconds});
     if disconnected(stream) {
         return Ok(());
     }
