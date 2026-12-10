@@ -1,0 +1,93 @@
+#version 450
+// Experimental Q3 KV for ordinary Qwen3. No subgroup size assumption.
+// One 128-coordinate block = two FP16 scales + 4 sets of 3 bit planes.
+// Separate kernel and format, never bind an existing Q4_64 allocation.
+// Zero status before dispatch. Reject any result with nonzero status.
+// Host validates shapes, strides, 32-bit bounds, buffer sizes and barriers.
+layout(local_size_x=128) in;
+layout(set=0,binding=1,std430) readonly buffer Input { float a[]; };
+layout(set=0,binding=2,std430) buffer Key { uint k[]; };
+layout(set=0,binding=3,std430) buffer Output { float c[]; };
+layout(set=0,binding=4,std430) buffer Value { uint v[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Arguments {
+    uint op; uint width; uint tokens; uint heads;
+    uint kvHeads; uint dim; uint stride; uint pos;
+} p;
+shared float scratch[128];
+shared uint codes[128];
+shared uint scales;
+float checked(float x) {
+    if (isnan(x) || isinf(x)) { atomicOr(status[0],1u); return 0.0; }
+    return x;
+}
+uint words() { return (1u+(p.width-1u)/128u)*13u; }
+// Dispatch (ceil(width/128),2,1), a=[key row,value row], pos=target token.
+void storeRow() {
+    uint block=gl_WorkGroupID.x, which=gl_WorkGroupID.y, lane=gl_LocalInvocationID.x;
+    if (block*128u>=p.width || which>1u) return;
+    uint idx=block*128u+lane;
+    float x=idx<p.width?checked(a[which*p.width+idx]):0.0;
+    scratch[lane]=abs(x);
+    barrier();
+    for(uint step=32u;step>0u;step>>=1u) {
+        if ((lane&63u)<step) scratch[lane]=max(scratch[lane],scratch[lane+step]);
+        barrier();
+    }
+    uint base=p.pos*words()+block*13u;
+    if (lane==0u) {
+        vec2 m=vec2(scratch[0],scratch[64]);
+        if (any(greaterThan(m,vec2(196512.0)))) atomicOr(status[0],2u);
+        vec2 s=clamp(m/3.0,vec2(0.00006103515625),vec2(65504.0));
+        scales=packHalf2x16(s);
+        if(which==0u) k[base]=scales; else v[base]=scales;
+    }
+    barrier();
+    float scale=unpackHalf2x16(scales)[lane/64u];
+    codes[lane]=uint(int(roundEven(clamp(x/scale,-3.0,3.0))))&7u;
+    barrier();
+    if(lane<12u) {
+        uint plane=lane%3u, start=lane/3u*32u, bits=0u;
+        for(uint i=0u;i<32u;++i) bits|=((codes[start+i]>>plane)&1u)<<i;
+        if(which==0u) k[base+1u+lane]=bits; else v[base+1u+lane]=bits;
+    }
+}
+float decode(uint token,uint coord,bool key) {
+    uint base=token*words()+coord/128u*13u;
+    uint start=base+1u+(coord%128u)/32u*3u;
+    float scale=unpackHalf2x16(key?k[base]:v[base])[(coord/64u)&1u];
+    uint word=0u;
+    for(uint i=0u;i<3u;++i) {
+        uint plane=key?k[start+i]:v[start+i];
+        word|=((plane>>(coord&31u))&1u)<<i;
+    }
+    return scale*float(int(word)-(word>=4u?8:0));
+}
+float reduceSum(float x) {
+    uint lane=gl_LocalInvocationID.x;
+    scratch[lane]=x;
+    barrier();
+    for(uint s=64u;s>0u;s>>=1u) {
+        if(lane<s) scratch[lane]+=scratch[lane+s];
+        barrier();
+    }
+    return scratch[0];
+}
+void main() {
+    if(p.op==3u) { storeRow(); return; }
+    uint t=gl_WorkGroupID.x, h=gl_WorkGroupID.y, lane=gl_LocalInvocationID.x;
+    if(h>=p.heads) return;
+    uint off=(h/(p.heads/p.kvHeads))*p.dim;
+    if(p.op==4u && t<p.tokens) { // (tokens,heads,1), a=query. Apply softmax separately.
+        float dotProduct=0.0;
+        for(uint i=lane;i<p.dim;i+=128u) dotProduct+=a[h*p.dim+i]*decode(t,off+i,true);
+        float score=reduceSum(dotProduct)*inversesqrt(float(p.dim));
+        if(lane==0u) c[h*p.stride+t]=checked(score);
+    } else if(p.op==5u) { // (ceil(dim/128),heads,1), a=normalised probabilities.
+        uint i=t*128u+lane;
+        if(i>=p.dim)return;
+        float result=0.0;
+        for(uint j=0u;j<p.tokens;++j) result+=a[h*p.stride+j]*decode(j,off+i,false);
+        c[h*p.dim+i]=checked(result);
+    }
+}
