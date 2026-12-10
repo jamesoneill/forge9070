@@ -1,0 +1,54 @@
+#version 450
+// Candidate for dense op 0 (ty=20, flags=0), ordinary descriptors only.
+// Uses ops.comp's push layout. One 128-lane group owns one output row.
+// The host must check input/output bounds, 32-bit byte offsets, n3=18*n0/32,
+// and round the storage buffer's byte size up to a full word.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint packedWords[]; };
+layout(set=0,binding=1,std430) readonly buffer Input { float x[]; };
+layout(set=0,binding=3,std430) writeonly buffer Output { float y[]; };
+layout(set=0,binding=6,std430) buffer Status { uint status[]; };
+layout(push_constant) uniform Parameters {
+    uint op; uint n0; uint n1; uint n2;
+    uint n3; uint n4; uint n5; uint n6;
+    float f0; float f1; uint off0; uint off1;
+    uint off2; uint off3; uint groups_x; uint flags;
+} p;
+// Same IQ4_NL codebook as the independent CPU quant_tables.rs.
+const int codebook[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+shared float scratch[128];
+uint byteAt(uint i) {
+    return (packedWords[i/4u]>>(8u*(i&3u)))&255u;
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint row=gl_WorkGroupID.x+gl_WorkGroupID.y*p.groups_x;
+    if (row>=p.n1) return;
+    if (p.op!=0u || p.n2!=20u || p.flags!=0u || p.n0==0u ||
+        (p.n0&31u)!=0u || p.n3!=(p.n0/32u)*18u || gl_WorkGroupID.z!=0u) {
+        if(lane==0u) atomicOr(status[0],2u);
+        return;
+    }
+    uint within=lane&15u;
+    float partial=0.0;
+    for(uint b=lane/16u;b<p.n0/32u;b+=8u) {
+        uint base=p.off0+row*p.n3+b*18u;
+        float scale=unpackHalf2x16(byteAt(base)|(byteAt(base+1u)<<8u)).x;
+        uint pair=byteAt(base+2u+within);
+        uint i=p.off1+b*32u+within;
+        // One quantized byte supplies two nonadjacent activation products.
+        partial+=(float(codebook[pair&15u])*scale)*x[i];
+        partial+=(float(codebook[pair>>4u])*scale)*x[i+16u];
+    }
+    scratch[lane]=partial;
+    barrier();
+    for(uint d=64u;d>0u;d>>=1u) {
+        if(lane<d) scratch[lane]+=scratch[lane+d];
+        barrier();
+    }
+    if(lane==0u) {
+        float result=scratch[0];
+        if(isnan(result)||isinf(result)) atomicOr(status[0],1u);
+        y[p.off2+row]=result;
+    }
+}
