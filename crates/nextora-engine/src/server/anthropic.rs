@@ -189,10 +189,36 @@ mod tests {
               {"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"main.rs"}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"source"}]}
         ],"tools":[{"name":"read_file","description":"read file","input_schema":{"type":"object"}}]});
-        let chat=to_chat(&input).unwrap();
-        assert_eq!(chat["messages"][2]["tool_calls"][0]["function"]["arguments"]["path"],"main.rs");
-        assert_eq!(chat["messages"][3]["role"],"tool");
-        assert!(ChatRequest::parse(&chat,256).is_ok());
+        // System instructions are optional. The bridge must preserve the
+        // assistant call and its result regardless of a leading system turn.
+        for with_system in [false, true] {
+            let mut request = input.clone();
+            if with_system {
+                request["system"] = json!("Read the requested file.");
+            }
+            let chat = to_chat(&request).unwrap();
+            let messages = chat["messages"].as_array().unwrap();
+            let offset = usize::from(with_system);
+            assert_eq!(messages.len(), offset + 3);
+            if with_system {
+                assert_eq!(messages[0]["role"], "system");
+            }
+            assert_eq!(messages[offset]["role"], "user");
+            let assistant = &messages[offset + 1];
+            assert_eq!(assistant["role"], "assistant");
+            let call = &assistant["tool_calls"][0];
+            assert_eq!(call["id"], "toolu_1");
+            assert_eq!(call["function"]["name"], "read_file");
+            assert_eq!(call["function"]["arguments"]["path"], "main.rs");
+            let result = &messages[offset + 2];
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["tool_call_id"], call["id"]);
+            assert_eq!(result["content"], "source");
+            assert!(ChatRequest::parse(&chat, 256).is_ok());
+            let mut orphan = chat.clone();
+            orphan["messages"][offset + 2]["tool_call_id"] = json!("missing");
+            assert!(ChatRequest::parse(&orphan, 256).is_err());
+        }
         let response=from_chat(&json!({"id":"x","model":"m","choices":[{"message":{"content":"",
             "tool_calls":[{"id":"toolu_2","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]},
             "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4}})).unwrap();
