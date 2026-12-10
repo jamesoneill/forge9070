@@ -1,6 +1,7 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod compaction;
 mod control;
+mod embeddings;
 mod decision;
 mod hub;
 mod insight;
@@ -41,6 +42,9 @@ pub struct ServeArgs {
     pub router_config: Option<PathBuf>,
     #[command(flatten)]
     pub backend: BackendArgs,
+    /// Offer single-string last-token Qwen3 embeddings at /v1/embeddings.
+    #[arg(long, default_value_t = false)]
+    hidden_embeddings: bool,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -750,6 +754,8 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
         return Ok(());
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/embeddings") if server.args.hidden_embeddings =>
+            embeddings::handle(server, stream, &request.body),
         ("POST", "/api/router/decide") => decision::preview(server, stream, &request),
         ("GET", "/health") => {
             let ready = server.router.is_some() || server.loaded.read().unwrap().is_some();
