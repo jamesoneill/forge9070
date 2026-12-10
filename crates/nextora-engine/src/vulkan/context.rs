@@ -2646,3 +2646,7 @@ mod selection_tests {
         assert_eq!(device.stats()["live_allocations"], 0);
     }
 }
+
+#[cfg(test)]
+#[path = "overlap_upload.rs"]
+mod overlap_upload;
