@@ -22,6 +22,11 @@ struct State {
     entries: BTreeMap<TensorKey, Entry>,
     recency: BTreeSet<(u128, TensorKey)>,
     resident: usize,
+    // At most one speculative triplet and one demand read per cache. The
+    // reservation covers the complete unpublished payload, even between reads.
+    reserved: usize,
+    warming: BTreeSet<TensorKey>,
+    loading: Option<TensorKey>,
     clock: u128,
     hits: u64,
     misses: u64,
@@ -42,11 +47,42 @@ pub(super) struct ExpertCache {
     state: Mutex<State>,
 }
 
+/// A loader may return early or unwind. Declare its reservation before the
+/// payload and reacquired lock, so both drop before cancellation refunds bytes.
+struct Reservation<'a> {
+    cache: Option<&'a ExpertCache>,
+    bytes: usize,
+    warm: bool,
+}
+
+impl Reservation<'_> {
+    fn release(&mut self, state: &mut State) {
+        self.cache = None;
+        state.reserved -= self.bytes;
+        if self.warm {
+            state.warming.clear();
+        } else {
+            state.loading = None;
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache {
+            let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.release(&mut state);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ExpertCacheStats {
     pub capacity_bytes: usize,
     /// Owned encoded weight payload, excluding map/page cache and metadata.
     pub resident_bytes: usize,
+    /// In-flight payload charged against capacity but not yet published.
+    pub reserved_bytes: usize,
     /// Resident entries currently borrowed by at least one immutable lease.
     pub pinned_bytes: usize,
     pub resident_entries: usize,
@@ -131,8 +167,13 @@ impl ExpertCache {
             return Ok(Some(data));
         }
         state.misses = state.misses.saturating_add(1);
-        let capacity = self.capacity.load(Ordering::Acquire);
-        if length > capacity || capacity == 0 {
+        // A same-key miss can immediately use the mapping while its owned copy
+        // loads. Non-offset platforms share a file cursor and cannot overlap IO.
+        let capacity = self.capacity.load(Ordering::Acquire).saturating_sub(state.reserved);
+        if length == 0 || length > capacity || state.loading.is_some()
+            || state.warming.contains(&key)
+            || (cfg!(not(any(unix, windows))) && !state.warming.is_empty())
+        {
             state.mapped_bypasses = state.mapped_bypasses.saturating_add(1);
             return Ok(None);
         }
@@ -167,20 +208,19 @@ impl ExpertCache {
                 state.evictions = state.evictions.saturating_add(1);
             }
         }
-        // Hold the lock across the bounded offset read: simultaneous misses
-        // cannot reserve separate overflow allocations beyond the byte ceiling.
-        let loaded = match load() {
-            Ok(data) => data,
-            Err(error) => {
-                state.read_errors = state.read_errors.saturating_add(1);
-                return Err(error);
-            }
-        };
-        anyhow::ensure!(
-            loaded.bytes.len() == length,
-            "expert loader returned wrong payload length"
-        );
-        Self::record_read(&mut state, &loaded);
+        state.loading = Some(key);
+        state.reserved += length;
+        let mut reservation = Reservation { cache: Some(self), bytes: length, warm: false };
+        drop(state);
+        let loaded = self.checked_read(length, load())?;
+        let mut state = self.state.lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+        // A shrink can invalidate a reservation, never an existing lease.
+        if !self.fits(&state) || state.entries.contains_key(&key) {
+            state.mapped_bypasses = state.mapped_bypasses.saturating_add(1);
+            return Ok(None);
+        }
+        reservation.release(&mut state);
         let bytes = Arc::new(OwnedBytes(loaded.bytes));
         state.resident += length;
         state.entries.insert(
@@ -192,6 +232,29 @@ impl ExpertCache {
         );
         state.recency.insert((touched, key));
         Ok(Some(bytes))
+    }
+
+    fn fits(&self, state: &State) -> bool {
+        state.resident.checked_add(state.reserved)
+            .is_some_and(|total| total <= self.capacity.load(Ordering::Acquire))
+    }
+
+    fn checked_read(&self, length: usize, result: Result<LoadedBytes>) -> Result<LoadedBytes> {
+        let mut state = self.state.lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+        match result.and_then(|data| {
+            anyhow::ensure!(data.bytes.len() == length, "expert loader returned wrong payload length");
+            Ok(data)
+        }) {
+            Ok(data) => {
+                Self::record_read(&mut state, &data);
+                Ok(data)
+            }
+            Err(error) => {
+                state.read_errors = state.read_errors.saturating_add(1);
+                Err(error)
+            }
+        }
     }
 
     fn record_read(state: &mut State, loaded: &LoadedBytes) {
@@ -221,47 +284,60 @@ impl ExpertCache {
         entries: &[(TensorKey, usize)],
         mut load: impl FnMut(TensorKey, usize) -> Result<LoadedBytes>,
     ) -> Result<Option<(usize, usize)>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-        let unique: std::collections::BTreeSet<_> = entries.iter().map(|(key, _)| *key).collect();
+        let unique: BTreeSet<_> = entries.iter().map(|(key, _)| *key).collect();
         anyhow::ensure!(
             unique.len() == entries.len(),
             "duplicate byte ranges in expert warmup batch"
         );
+        let mut state = self.state.lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
         let mut needed = 0usize;
+        let mut missing = Vec::new();
         for &(key, bytes) in entries {
+            anyhow::ensure!(bytes > 0, "empty expert warmup payload");
             if !state.entries.contains_key(&key) {
                 needed = needed
                     .checked_add(bytes)
                     .ok_or_else(|| anyhow::anyhow!("warmup payload overflow"))?;
+                missing.push((key, bytes));
             }
         }
-        let remaining = self.capacity.load(Ordering::Acquire).saturating_sub(state.resident);
-        if needed > remaining {
+        if missing.is_empty() {
+            return Ok(Some((0, 0)));
+        }
+        let remaining = self.capacity.load(Ordering::Acquire)
+            .saturating_sub(state.resident).saturating_sub(state.reserved);
+        if needed > remaining || !state.warming.is_empty()
+            || state.loading.is_some_and(|key| unique.contains(&key))
+            || (cfg!(not(any(unix, windows))) && state.loading.is_some())
+        {
             return Ok(None);
         }
-        let mut loaded = Vec::new();
-        for &(key, length) in entries {
-            if state.entries.contains_key(&key) {
-                continue;
+        state.warming = missing.iter().map(|&(key, _)| key).collect();
+        state.reserved += needed;
+        let mut reservation = Reservation { cache: Some(self), bytes: needed, warm: true };
+        drop(state);
+        let mut loaded = Vec::with_capacity(missing.len());
+        for (key, length) in missing {
+            if self.capacity.load(Ordering::Acquire) < needed {
+                return Ok(None);
             }
-            let data = match load(key, length) {
-                Ok(data) => data,
-                Err(error) => {
-                    state.read_errors = state.read_errors.saturating_add(1);
-                    return Err(error);
-                }
-            };
-            anyhow::ensure!(
-                data.bytes.len() == length,
-                "warmup loader returned wrong payload length"
-            );
-            Self::record_read(&mut state, &data);
+            let data = self.checked_read(length, load(key, length))?;
             loaded.push((key, Arc::new(OwnedBytes(data.bytes))));
         }
+        let mut state = self.state.lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+        // Do not pin earlier hits speculatively. A resize or demand eviction
+        // may have removed them. Publish only a complete, still-fitting batch.
+        if !self.fits(&state)
+            || loaded.iter().any(|(key, _)| state.entries.contains_key(key))
+            || entries.iter().any(|(key, _)|
+                !state.warming.contains(key) && !state.entries.contains_key(key))
+        {
+            return Ok(None);
+        }
         let matrices = loaded.len();
+        reservation.release(&mut state);
         for (key, bytes) in loaded {
             state.clock = state.clock.saturating_add(1);
             let touched = state.clock;
@@ -302,6 +378,7 @@ impl ExpertCache {
         Ok(ExpertCacheStats {
             capacity_bytes: self.capacity.load(Ordering::Acquire),
             resident_bytes: state.resident,
+            reserved_bytes: state.reserved,
             pinned_bytes: state
                 .entries
                 .values()
@@ -336,6 +413,113 @@ mod tests {
             length,
             quantization: 0,
         }
+    }
+
+    fn payload(length: usize) -> LoadedBytes {
+        LoadedBytes { bytes: vec![3; length], method: ReadMethod::Memory, direct_fallback: false }
+    }
+
+    #[test]
+    fn paused_warmup_does_not_block_hits_or_allow_duplicate_reads() {
+        use std::{sync::mpsc::channel, time::Duration};
+        let cache = Arc::new(ExpertCache::new(16));
+        drop(cache.lease(key(0, 4), &[7; 4]).unwrap());
+        let other = Arc::clone(&cache);
+        let (started, ready) = channel();
+        let (resume, paused) = channel();
+        let wait = Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            other.warm_batch(&[(key(4, 4), 4), (key(8, 4), 4)], |k, n| {
+                if k == key(4, 4) {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(wait).expect("cache stalled behind prefetch IO");
+                }
+                Ok(payload(n))
+            })
+        });
+        ready.recv_timeout(wait).unwrap();
+        let stats = cache.stats().unwrap();
+        assert_eq!((stats.resident_bytes, stats.reserved_bytes), (4, 8));
+        let pinned = cache.prefill_lease(key(0, 4)).unwrap().unwrap();
+        assert!(cache.prefill_lease(key(4, 4)).unwrap().is_none());
+        assert!(cache.lease_with(key(4, 4), 4, || panic!("duplicate read")).unwrap().is_none());
+        assert!(cache.warm_batch(&[(key(8, 4), 4)], |_, _| panic!("overlap")).unwrap().is_none());
+        assert!(cache.lease_with(key(16, 8), 8, || panic!("over budget")).unwrap().is_none());
+        #[cfg(any(unix, windows))]
+        let demand = cache.lease_with(key(12, 4), 4, || {
+            let stats = cache.stats()?;
+            assert_eq!((stats.resident_bytes, stats.reserved_bytes), (4, 12));
+            Ok(payload(4))
+        }).unwrap().unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Some((2, 8)));
+        let stats = cache.stats().unwrap();
+        assert_eq!(stats.reserved_bytes, 0);
+        assert!(stats.resident_bytes <= 16);
+        assert_eq!(pinned.0, [7; 4]);
+        #[cfg(any(unix, windows))]
+        assert_eq!(demand.0, [3; 4]);
+    }
+
+    #[test]
+    fn shrink_during_read_cancels_publication_and_refunds_reserved_bytes() {
+        let cache = ExpertCache::new(12);
+        let entries = [(key(0, 4), 4), (key(4, 4), 4), (key(8, 4), 4)];
+        let mut calls = 0;
+        let result = cache.warm_batch(&entries, |_, n| {
+            calls += 1;
+            if calls == 3 {
+                assert!(cache.state.try_lock().is_ok());
+                cache.resize(4)?;
+                assert!(cache.lease_with(key(20, 4), 4, || panic!("still reserved"))?.is_none());
+            }
+            Ok(payload(n))
+        }).unwrap();
+        assert_eq!(result, None);
+        let stats = cache.stats().unwrap();
+        assert_eq!((stats.resident_entries, stats.reserved_bytes), (0, 0));
+        let result = cache.lease_with(key(0, 4), 4, || {
+            assert!(cache.state.try_lock().is_ok());
+            cache.resize(0)?;
+            Ok(payload(4))
+        }).unwrap();
+        assert!(result.is_none());
+        assert_eq!(cache.stats().unwrap().reserved_bytes, 0);
+        cache.resize(12).unwrap();
+        assert_eq!(cache.warm_batch(&entries, |_, n| Ok(payload(n))).unwrap(), Some((3, 12)));
+    }
+
+    #[test]
+    fn evicted_hit_invalidates_whole_triplet_even_if_capacity_recovers() {
+        let cache = ExpertCache::new(12);
+        drop(cache.lease(key(0, 4), &[1; 4]).unwrap());
+        let ranges = [(key(0, 4), 4), (key(4, 4), 4), (key(8, 4), 4)];
+        let result = cache.warm_batch(&ranges, |k, n| {
+            assert_ne!(k, key(0, 4));
+            if k == key(8, 4) {
+                cache.resize(0)?;
+                cache.resize(12)?;
+            }
+            Ok(payload(n))
+        }).unwrap();
+        assert_eq!(result, None);
+        let stats = cache.stats().unwrap();
+        assert_eq!((stats.resident_entries, stats.reserved_bytes), (0, 0));
+    }
+
+    #[test]
+    fn short_read_error_or_loader_unwind_never_leaks_a_reservation() {
+        let cache = ExpertCache::new(4);
+        let entries = [(key(0, 4), 4)];
+        assert!(cache.warm_batch(&entries, |_, _| Ok(payload(3))).is_err());
+        assert!(cache.lease_with(key(0, 4), 4, || anyhow::bail!("demand failed")).is_err());
+        assert_eq!(cache.stats().unwrap().read_errors, 2);
+        let failure = std::panic::catch_unwind(|| {
+            let _ = cache.warm_batch(&entries, |_, _| panic!("injected loader panic"));
+        });
+        assert!(failure.is_err());
+        assert_eq!(cache.stats().unwrap().reserved_bytes, 0);
+        assert_eq!(cache.warm_batch(&entries, |_, n| Ok(payload(n))).unwrap(), Some((1, 4)));
     }
 
     #[test]
