@@ -1,47 +1,82 @@
 # Experimental Anthropic Messages compatibility
 
-Nextora exposes **POST /v1/messages** as a local, non-streaming translation layer over the same native inference engine used by `/v1/chat/completions`. It does **not** call an external Anthropic service, wrap another inference runtime, or bypass model admission and memory limits.
+`POST /v1/messages` runs local inference through the same model router,
+request queue, context checks and memory limits as Chat Completions. Nextora
+supports JSON responses and named server-sent events (SSE). It makes no
+request to Anthropic.
 
-## Supported subset
+## Try a streaming request
 
-- Text-only system, user and assistant messages.
-- Function `tool_use` and matching `tool_result` content blocks.
-- `max_tokens`, `temperature`, `top_p`, `stop_sequences`, tools, and `tool_choice.type` of `auto` or `none`.
-- Text or tool-call responses using Anthropic message fields, stop reason and token usage.
-
-**Not supported:** event-streaming, extended thinking, images, audio, web search tools, forced tool choice, provider-specific features, prompt caching semantics or complete Claude Code compatibility. Unsupported request fields and content blocks are explicitly rejected with HTTP 400, rather than silently ignored.
-
-## Example
-
-Start a local Nextora service with a supported GGUF checkpoint, using your chosen `--backend`, `--model`, `--ctx`, and `--api-key` settings. Select the exact active model ID from `GET /v1/models`, or a registered router alias.
+Start Nextora with a supported GGUF model. Supply a local bearer key if
+configured, then substitute the model ID from `GET /v1/models` or a router
+alias in this example.
 
 ```bash
-curl -sS http://127.0.0.1:9070/v1/messages \
+curl -N -sS http://127.0.0.1:9070/v1/messages \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer YOUR_LOCAL_KEY' \
   -d '{
     "model":"YOUR_LOCAL_MODEL_ID",
     "max_tokens":128,
-    "stream":false,
-    "messages":[{"role":"user","content":"Explain an atomically swapped config file."}]
+    "stream":true,
+    "messages":[{"role":"user","content":"How can I replace a config file atomically?"}]
   }'
 ```
 
-The response uses `type: "message"`, `content` text or tool-use blocks, `usage.input_tokens`, `usage.output_tokens`, and `stop_reason`. No external requests are involved. Native token accounting still depends on the loaded checkpoint's tokenizer and embedded chat template.
+Omit `stream` or set it to `false` to receive one JSON message. The service
+uses the loaded model's tokenizer for input and output usage.
 
-## Security and correctness
+## Reading a stream
 
-- The normal local-service bearer-key and same-origin checks are retained.
-- Invalid requests are rejected before model loading.
-- Tool call IDs must pair correctly with tool results; clients execute tools, not Nextora.
-- Ordinary admission, model leases, queue limits, context budgets, cancellation and hardware selection remain unchanged.
-- Streaming must be implemented separately with a documented event-conversion state machine and end-to-end tests before claiming Claude Code support.
+The adapter follows the [Messages streaming event format](https://platform.claude.com/docs/en/build-with-claude/streaming).
+Each SSE event name matches the JSON `type` in its data.
 
-Run local synthetic HTTP checks with:
+1. `message_start` carries the ID, resolved model, empty content, and input token count.
+2. Each content block has an index shared by `content_block_start`,
+   `content_block_delta` and `content_block_stop`. Append `text_delta.text`
+   in order. For `tool_use`, concatenate `input_json_delta.partial_json`
+   and parse it as a JSON object once the block closes.
+3. `message_delta` reports the cumulative output token count and stop reason
+   (`end_turn`, `max_tokens`, `stop_sequence` or `tool_use`). A matched
+   stop sequence is returned separately from the text.
+4. `message_stop` ends a successful response. A terminal `error` event
+   signals failure after headers. Discard incomplete results and do not
+   execute pending tools after an error or disconnection.
+
+Plain text streams during generation. The decoder holds back the final 16
+bytes or the longest stop sequence, whichever is larger, so short answers
+may arrive in one delta. When tools are enabled, the server buffers generated
+content until it can parse the calls and validate tool names and JSON object
+arguments. Each call uses one complete argument delta. Clients validate
+arguments against their own schemas, authorise and execute tools locally,
+then pass each ID back in a matching `tool_result`.
+
+## Supported requests and limits
+
+- Supply `model`, `max_tokens` and a `messages` array. System, user and
+  assistant text can be strings or arrays of text blocks.
+- Function tool definitions accept `name`, optional `description` and
+  `input_schema`. Tool history uses assistant `tool_use` blocks followed by
+  user `tool_result` blocks. Keep user text and tool results in separate turns.
+- Optional controls include `temperature`, `top_p`, `stop_sequences` and
+  `tool_choice.type` of `auto` or `none`.
+- Unsupported top-level fields, extended thinking, images, audio, hosted tools,
+  forced tool choices and eager argument streaming return HTTP 400 before SSE.
+  The adapter asks the chat template to disable thinking and excludes native
+  reasoning fields from the response.
+- Authentication, same-origin checks and errors before the stream opens use
+  Nextora's native HTTP conventions. The existing Chat Completions route
+  retains its own protocol. Claude Code and provider SDK compatibility remain
+  unverified.
+
+## Synthetic CPU checks
 
 ```bash
+cargo test --locked -p nextora-engine --lib server::anthropic
 cargo build --locked -p nextora-engine
 python scripts/validate-anthropic-api.py --binary target/debug/nextora --output artifacts/anthropic-api.json
 ```
 
-These are synthetic CPU correctness checks, **not** proof of interoperability with a specific agent client, pretrained tool-calling quality or RX 9070 XT speed.
+The fixtures exercise framing, stop sequences, generated tools, error
+handling and chat round trips. They do not measure pretrained model quality
+or physical GPU performance.

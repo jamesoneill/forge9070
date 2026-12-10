@@ -1072,15 +1072,19 @@ fn generate(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
         )?;
-        let mut first = chunk(
+        if anthropic {
+            anthropic::start(stream, &id, &loaded.id, prompt.len())?;
+        } else {
+            let mut first = chunk(
                 &id,
                 created,
                 &loaded.id,
                 json!({"role":"assistant","content":""}),
                 None,
             );
-        if let Some(route) = routing { first["routing"] = route.clone(); }
-        sse(stream, &first)?;
+            if let Some(route) = routing { first["routing"] = route.clone(); }
+            sse(stream, &first)?;
+        }
     }
     // A greedy chat never consults prompt frequencies. Avoid rebuilding a
     // histogram of a potentially very large cached coding prompt.
@@ -1088,6 +1092,7 @@ fn generate(
     let mut tokens = Vec::with_capacity(request.max_tokens);
     let mut text = String::new();
     let mut finish = "length";
+    let mut matched_stop = None;
     let mut emitted = 0usize;
     let start = Instant::now();
     let mut decode_token = loaded.model.tokenizer.stream_decoder();
@@ -1137,16 +1142,12 @@ fn generate(
                     end -= 1;
                 }
                 if end > emitted {
-                    sse(
-                        stream,
-                        &chunk(
-                            &id,
-                            created,
-                            &loaded.id,
-                            json!({"content":&text[emitted..end]}),
-                            None,
-                        ),
-                    )?;
+                    let delta = &text[emitted..end];
+                    if anthropic {
+                        anthropic::text_delta(stream, emitted == 0, delta)?;
+                    } else {
+                        sse(stream, &chunk(&id, created, &loaded.id, json!({"content":delta}), None))?;
+                    }
                     emitted = end;
                 }
             }
@@ -1166,13 +1167,20 @@ fn generate(
             "incremental decoder changed an emitted prefix"
         );
         text = completed;
-        if let Some(at) = request.stops.iter().filter_map(|s| text.find(s)).min() {
+        if let Some((at, stop)) = request.stops.iter()
+            .filter_map(|s| text.find(s).map(|at| (at, s.as_str())))
+            .min_by_key(|(at, _)| *at)
+        {
             text.truncate(at);
+            matched_stop = Some(stop);
             finish = "stop";
         }
         Ok(())
     })();
     if let Err(e) = run {
+        if request.stream && anthropic {
+            return anthropic::error(stream, "native generation failed");
+        }
         if request.stream {
             sse(stream, &error_value(&format!("generation failed: {e}")))?;
             write!(stream, "data: [DONE]\n\n")?;
@@ -1188,6 +1196,9 @@ fn generate(
     let message = match parse_output(&text, request, &id) {
         Ok(m) => m,
         Err(e) => {
+            if request.stream && anthropic {
+                return anthropic::error(stream, "invalid generated response");
+            }
             if request.stream {
                 sse(stream, &error_value(&e.to_string()))?;
                 write!(stream, "data: [DONE]\n\n")?;
@@ -1201,7 +1212,7 @@ fn generate(
     }
     insight_trace.complete(tokens.len(), decode_seconds);
     let usage = json!({"prompt_tokens":prompt.len(),"completion_tokens":tokens.len(),"total_tokens":prompt.len()+tokens.len(),"prompt_tokens_details":{"cached_tokens":cached_prompt_tokens}});
-    if request.stream {
+    if request.stream && !anthropic {
         if let Some(reasoning) = message.get("reasoning_content") {
             sse(
                 stream,
@@ -1258,8 +1269,15 @@ fn generate(
         let mut response = json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings});
         if let Some(route) = routing { response["routing"] = route.clone(); }
         if anthropic {
-            match anthropic::from_chat(&response) {
+            match anthropic::from_chat(&response, matched_stop) {
+                Ok(message) if request.stream => {
+                    let Some(prefix) = text.get(..emitted) else {
+                        return anthropic::error(stream, "invalid emitted prefix");
+                    };
+                    anthropic::finish(stream, &message, prefix)
+                }
                 Ok(message) => json_response(stream, 200, &message),
+                Err(_) if request.stream => anthropic::error(stream, "response conversion failed"),
                 Err(error) => json_response(stream, 503, &error_value(&format!("Anthropic response conversion: {error}"))),
             }
         } else {
