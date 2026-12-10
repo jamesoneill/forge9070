@@ -1234,7 +1234,16 @@ fn generate(
         }
         Ok(())
     })();
+    // Handle EOS, stop strings and disconnects before publishing this cache.
+    // A failed rewind must also terminate an already-open event stream.
+    let run = run.and_then(|()| {
+        if !lookup.is_empty() && state.position() > lease.history.len() {
+            loaded.model.rewind_speculative(state, lease.history.len())?;
+        }
+        Ok(())
+    });
     if let Err(e) = run {
+        lease.cacheable = false;
         if request.stream && anthropic {
             return anthropic::error(stream, "native generation failed");
         }
@@ -1244,13 +1253,6 @@ fn generate(
             return Ok(());
         }
         return json_response(stream, 503, &error_value(&e.to_string()));
-    }
-    // A stop sequence or EOS can end decoding before all accepted rows are
-    // consumed. Expose only the history that the ordinary decoder committed.
-    if !lookup.is_empty() && state.position() > lease.history.len() {
-        lease.cacheable = false;
-        loaded.model.rewind_speculative(state, lease.history.len())?;
-        lease.cacheable = true;
     }
     let decode_seconds = start.elapsed().as_secs_f64();
     let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,

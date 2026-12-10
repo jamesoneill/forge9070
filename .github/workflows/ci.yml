@@ -59,6 +59,16 @@ jobs:
           python scripts/test-benchmark-concurrency.py
           python scripts/benchmark-backends.py --help
           python scripts/test-benchmark-backends.py
+          python scripts/test-auto-summary.py
+          python scripts/test-compare-radeon-hosts.py
+          python scripts/test-dflash2-check.py
+          python scripts/test-evaluate-embeddings.py
+          python scripts/test-iq4-pair.py
+          python scripts/test-overlap-upload.py
+          python scripts/test-q3-kv.py
+          python scripts/test-qwen4-geometry.py
+          python scripts/test-residual-rms.py
+          python scripts/test-session-journal.py
       - name: Reproduce the MiniCPM5 fixture
         run: python scripts/make_minicpm5_fixture.py tests/fixtures/tiny-minicpm5.gguf --check
       - name: Reproduce Qwen35 target and trained-head MTP scalar fixtures
@@ -99,6 +109,11 @@ jobs:
             crates/nextora-engine/shaders/sparse_attention.comp \
             -o artifacts/nextora-sparse-attention.spv
           spirv-val --target-env vulkan1.1 artifacts/nextora-sparse-attention.spv
+          for shader in crates/nextora-engine/shaders/experimental/*.comp; do
+            module="artifacts/$(basename "$shader" .comp).spv"
+            glslangValidator -V --target-env vulkan1.1 "$shader" -o "$module"
+            spirv-val --target-env vulkan1.1 "$module"
+          done
           for module in crates/nextora-engine/src/vulkan/*.spv; do
             spirv-val --target-env vulkan1.1 "$module"
           done
