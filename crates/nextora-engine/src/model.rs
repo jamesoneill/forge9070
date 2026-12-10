@@ -189,6 +189,7 @@ pub struct Model {
 
 #[derive(Debug, Default)]
 struct Kv {
+    packed: Option<crate::host_kv::Cache>,
     keys: Vec<f32>,
     values: Vec<f32>,
 }
@@ -243,7 +244,7 @@ impl Scratch {
     }
 }
 
-/// Independent F32 KV cache plus scratch for one request. No KV or scratch is
+/// Independent dense or packed KV cache plus scratch for one request. No KV or scratch is
 /// shared with another sequence. Reset retains allocations for the next request.
 #[derive(Debug)]
 pub struct Sequence {
@@ -283,6 +284,7 @@ impl Sequence {
         }
         self.layers
             .get(layer)
+            .filter(|kv| kv.packed.is_none())
             .map(|kv| (kv.keys.as_slice(), kv.values.as_slice()))
     }
 
@@ -302,6 +304,7 @@ impl Sequence {
 
     fn rewind(&mut self, position: usize) {
         for kv in &mut self.layers {
+            if let Some(cache) = &mut kv.packed { cache.truncate(position); }
             kv.keys.truncate(position * self.kv_width);
             kv.values.truncate(position * self.kv_width);
         }
@@ -960,12 +963,20 @@ impl Model {
     }
 
     pub fn new_sequence(&self) -> Sequence {
+        self.sequence_with_format(crate::host_kv::Format::F32)
+    }
+
+    pub(crate) fn sequence_with_format(&self, format: crate::host_kv::Format) -> Sequence {
         Sequence {
             owner: Arc::clone(&self.owner),
             position: 0,
             kv_width: self.config.head_count_kv * self.config.head_dim,
             layers: (0..self.config.block_count)
-                .map(|_| Kv::default())
+                .map(|_| Kv {
+                    packed: (format != crate::host_kv::Format::F32)
+                        .then(|| crate::host_kv::Cache::new(format)),
+                    ..Kv::default()
+                })
                 .collect(),
             scratch: Scratch::new(&self.config),
             qwen38: self.qwen38.as_ref().map(Qwen38::new_state),
@@ -1184,6 +1195,7 @@ impl Model {
         // Reserve only the next initialized row; an oversized requested context
         // does not eagerly allocate every possible request's entire KV capacity.
         for kv in &mut sequence.layers {
+            if kv.packed.is_some() { continue; }
             kv.keys
                 .try_reserve(sequence.kv_width)
                 .context("reserve key cache row")?;
@@ -1227,19 +1239,21 @@ impl Model {
             }
             math::rope_heads(&mut s.query, c.head_dim, &s.rope_cos, &s.rope_sin)?;
             math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
-            kv.keys.extend_from_slice(&s.key);
-            kv.values.extend_from_slice(&s.value);
-            math::grouped_attention(
-                &s.query,
-                &kv.keys,
-                &kv.values,
-                sequence.position + 1,
-                c.head_count,
-                c.head_count_kv,
-                c.head_dim,
-                &mut s.attention_scores,
-                &mut s.attention,
-            )?;
+            if let Some(cache) = &mut kv.packed {
+                cache.append(&s.key, &s.value)?;
+                cache.attention(
+                    &s.query, sequence.position + 1, c.head_count, c.head_count_kv,
+                    c.head_dim, &mut s.attention_scores, &mut s.attention,
+                )?;
+            } else {
+                kv.keys.extend_from_slice(&s.key);
+                kv.values.extend_from_slice(&s.value);
+                math::grouped_attention(
+                    &s.query, &kv.keys, &kv.values, sequence.position + 1,
+                    c.head_count, c.head_count_kv, c.head_dim,
+                    &mut s.attention_scores, &mut s.attention,
+                )?;
+            }
             if let Some(gate) = &layer.attention_gate {
                 self.executor.matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.attention_gate)?;
                 for (value, logit) in s.attention.iter_mut().zip(&s.attention_gate) {
@@ -1509,6 +1523,28 @@ mod tests {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
             assert!((x - y).abs() <= 1e-5, "{x} != {y}");
+        }
+    }
+
+    #[test]
+    fn packed_kv_handles_rewind_reset_and_prefill_on_both_qwen3_paths() {
+        use crate::host_kv::Format;
+        for moe in [false, true] {
+            let model = loaded(moe, 16);
+            for format in [Format::Q8, Format::Q4, Format::Q3] {
+                let mut state = model.sequence_with_format(format);
+                let prompt = [3, 8, 19, 77];
+                let expected = model.prefill(&mut state, &prompt).unwrap();
+                assert!(expected.logits.iter().all(|v| v.is_finite()));
+                assert!(state.kv(0).is_none());
+                assert!(state.layers.iter().all(|kv| kv.keys.capacity() == 0 && kv.values.capacity() == 0));
+                state.rewind(2);
+                assert_eq!(model.prefill(&mut state, &prompt[2..]).unwrap().logits, expected.logits);
+                state.reset();
+                let mut output = Step::default();
+                for token in prompt { model.step_into(&mut state, token, &mut output).unwrap(); }
+                assert_eq!(output.logits, expected.logits);
+            }
         }
     }
 

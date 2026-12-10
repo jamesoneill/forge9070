@@ -150,6 +150,9 @@ pub enum EngineCommand {
         /// Independent sequences sharing model weights and the selected backend.
         #[arg(long, default_value_t = 1)]
         requests: usize,
+        /// Cycle or truncate tokenised input for a reproducible occupied context.
+        #[arg(long)]
+        bench_prompt_tokens: Option<usize>,
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
@@ -161,6 +164,9 @@ pub struct Input {
     model: PathBuf,
     #[command(flatten)]
     backend: BackendArgs,
+    /// Experimental Qwen3 CPU cache. Quantised formats can change generated tokens.
+    #[arg(long, value_enum, default_value = "f32")]
+    host_kv: crate::host_kv::Format,
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
     /// Raw text, without an implicit chat template. Use - to read standard input.
@@ -348,6 +354,7 @@ fn dispatch(command: EngineCommand) -> Result<()> {
             reps,
             warmup,
             requests,
+            bench_prompt_tokens,
             json_out,
         } => bench(
             input,
@@ -355,6 +362,7 @@ fn dispatch(command: EngineCommand) -> Result<()> {
             reps,
             warmup,
             requests,
+            bench_prompt_tokens,
             json_out.as_deref(),
         ),
     }
@@ -374,10 +382,10 @@ struct Loaded {
     tokenize_seconds: f64,
 }
 
-fn load(input: &Input, reserve: usize) -> Result<Loaded> {
+fn load(input: &Input, reserve: usize, repeat_to: Option<usize>) -> Result<Loaded> {
     ensure!(reserve > 0, "output/decode count must be positive");
     let start = Instant::now();
-    let model = RuntimeModel::load(&input.model, input.ctx, &input.backend)?;
+    let model = RuntimeModel::load_cached(&input.model, input.ctx, &input.backend, input.host_kv, 0, false, |_| {})?;
     let load_seconds = start.elapsed().as_secs_f64();
     let text = if input.prompt == "-" {
         let mut s = String::new();
@@ -394,8 +402,14 @@ fn load(input: &Input, reserve: usize) -> Result<Loaded> {
         input.prompt.clone()
     };
     let start = Instant::now();
-    let prompt = model.tokenizer.encode(&text)?;
+    let mut prompt = model.tokenizer.encode(&text)?;
     ensure!(!prompt.is_empty(), "prompt must contain at least one token");
+    if let Some(target) = repeat_to {
+        ensure!((1..=1_048_576).contains(&target)
+            && target.checked_add(reserve).is_some_and(|n| n <= model.context()),
+            "benchmark prompt plus output exceeds context or invalid --bench-prompt-tokens");
+        prompt = prompt.iter().copied().cycle().take(target).collect();
+    }
     ensure!(
         prompt
             .len()
@@ -414,7 +428,7 @@ fn load(input: &Input, reserve: usize) -> Result<Loaded> {
 }
 
 fn generate(input: Input, max_tokens: usize, json: bool) -> Result<()> {
-    let loaded = load(&input, max_tokens)?;
+    let loaded = load(&input, max_tokens, None)?;
     let model = &loaded.model;
     let mut sequence = model.new_sequence()?;
     let prefill_start = Instant::now();
@@ -630,6 +644,7 @@ fn bench(
     reps: usize,
     warmup: usize,
     requests: usize,
+    bench_prompt_tokens: Option<usize>,
     path: Option<&Path>,
 ) -> Result<()> {
     ensure!((1..=100).contains(&reps), "--reps must be in 1..=100");
@@ -639,7 +654,7 @@ fn bench(
         check_report_destination(&input.model, path)?;
     }
     input.backend.state_slots = requests;
-    let loaded = load(&input, steps)?;
+    let loaded = load(&input, steps, bench_prompt_tokens)?;
     if let Some(report) = path {
         for shard in loaded.model.source.shard_paths() {
             check_report_destination(shard, report)?;
@@ -665,6 +680,7 @@ fn bench(
         "model_file_bytes": loaded.model.source.mapped_bytes(),
         "model_config": loaded.model.config(),
         "worker_threads": rayon::current_num_threads(), "concurrent_requests": requests,
+        "bench_prompt_tokens": bench_prompt_tokens,
         "prompt_tokens_per_request": loaded.prompt.len(), "decode_steps_per_request": steps,
         "warmup_iterations_excluded": warmup, "repetitions": reps,
         "load_seconds_excluded": loaded.load_seconds, "tokenize_seconds_excluded": loaded.tokenize_seconds,

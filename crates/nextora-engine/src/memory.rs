@@ -22,6 +22,9 @@ pub struct HostMemoryPlan {
     pub dense_page_allowance_bytes: u64,
     pub state_reserve_bytes: u64,
     pub state_slots: usize,
+    pub(crate) host_kv_format: crate::host_kv::Format,
+    pub recurrent_cache_bytes: usize,
+    pub prompt_lookup_bytes_per_slot: usize,
     pub ram_context_payload_bytes: u64,
     pub ram_context_peak_bytes: u64,
     pub vulkan_host_budget_bytes: u64,
@@ -129,6 +132,15 @@ fn plan_available(source: &Gguf, context: usize, slots: usize, host_state: bool,
 fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bool,
     explicit_mib: Option<usize>, margin_mib: usize, available: u64,
     precision: KvPrecision, placement: KvPlacement, ram_cap_mib: Option<usize>) -> Result<HostMemoryPlan> {
+    plan_host_cache(source, context, slots, host_state, explicit_mib, margin_mib, available,
+        precision, placement, ram_cap_mib, crate::host_kv::Format::F32, 0, 0)
+}
+
+pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_state: bool,
+    explicit_mib: Option<usize>, margin_mib: usize, available: u64,
+    precision: KvPrecision, placement: KvPlacement, ram_cap_mib: Option<usize>,
+    host_kv_format: crate::host_kv::Format, recurrent_cache_bytes: usize,
+    prompt_lookup_bytes_per_slot: usize) -> Result<HostMemoryPlan> {
     ensure!(
         (1..=4).contains(&slots),
         "memory plan requires 1..=4 sequence slots"
@@ -147,6 +159,11 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
         .context("memory plan requires general.architecture")?;
+    ensure!(host_kv_format == crate::host_kv::Format::F32
+        || (host_state && matches!(arch, "qwen3" | "qwen3moe")),
+        "packed host KV requires Qwen3 or Qwen3 MoE with CPU state");
+    ensure!(recurrent_cache_bytes == 0 || (host_state && arch == "qwen35"),
+        "recurrent cache requires Qwen3.5 with CPU state");
     let mut experts = 0u64;
     let mut lazy = 0u64;
     let mut dense = 0u64;
@@ -195,7 +212,7 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
                 largest_ram_row = bytes.max(largest_ram_row);
             }
             kv_per_token = kv_per_token
-                .checked_add(t.dims[1].checked_mul(4).context("KV width overflow")?)
+                .checked_add(u64::try_from(host_kv_format.row_bytes(usize::try_from(t.dims[1])?)?)?)
                 .context("KV total overflow")?;
         }
         if kind == Some("indexer.k_proj.weight") {
@@ -281,8 +298,12 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         // the maximum64MiB expert staging window, transfers, and small CPU scratch.
         (ram_peak as u128).checked_add(96 * 1024 * 1024).context("Vulkan host-state overflow")?
     };
+    let per_sequence = per_sequence.checked_add(prompt_lookup_bytes_per_slot as u128)
+        .context("prompt lookup reserve overflow")?;
     let state = u64::try_from(product(&[per_sequence, slots as u128])?)
-        .context("host sequence reserve overflow")?;
+        .context("host sequence reserve overflow")?
+        .checked_add(u64::try_from(recurrent_cache_bytes)?)
+        .context("recurrent cache reserve overflow")?;
     if let Some(mib) = ram_cap_mib {
         ensure!(placement == KvPlacement::Ram, "a context RAM cap requires RAM context placement");
         let cap = (mib as u64).checked_mul(1024 * 1024).context("context RAM budget overflow")?;
@@ -296,6 +317,8 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         dense.saturating_add(state) <= available,
         "dense-page and sequence-state allowance exceeds available RAM; reduce context or concurrent slots"
     );
+    ensure!((recurrent_cache_bytes == 0 && prompt_lookup_bytes_per_slot == 0) || reserve <= available,
+        "cache and lookup allowance plus model, active states and OS margin exceeds available RAM");
     ensure!(placement.is_gpu() || reserve <= available,
         "RAM context requires {reserve} bytes including model pages and OS reserve; only {available} bytes are available");
     let safe = available.saturating_sub(reserve).min(experts);
@@ -323,6 +346,9 @@ fn plan_available_kv(source: &Gguf, context: usize, slots: usize, host_state: bo
         dense_page_allowance_bytes: dense,
         state_reserve_bytes: state,
         state_slots: slots,
+        host_kv_format,
+        recurrent_cache_bytes,
+        prompt_lookup_bytes_per_slot,
         ram_context_payload_bytes: ram_payload.checked_mul(slots as u64).context("RAM context slot overflow")?,
         ram_context_peak_bytes: ram_peak.checked_mul(slots as u64).context("RAM context slot overflow")?,
         vulkan_host_budget_bytes: if host_state { 0 } else { state },
@@ -472,6 +498,28 @@ mod tests {
             );
         }
         g
+    }
+
+    #[test]
+    fn host_format_reserves_exact_rows_before_expert_admission() {
+        use crate::host_kv::Format;
+        let mut g = source("qwen3");
+        for kind in ["k", "v"] {
+            tensor(&mut g, &format!("blk.0.attn_{kind}.weight"), &[256, 512], QuantType::F32);
+        }
+        for slots in [1, 2, 4] {
+            for format in [Format::F32, Format::Q8, Format::Q4, Format::Q3] {
+                let plan = plan_host_cache(&g, 4096, slots, true, Some(0), 0, 8*GIB,
+                    KvPrecision::F32, KvPlacement::Gpu, None, format, 0, 8 << 20).unwrap();
+                let payload = (format.row_bytes(512).unwrap() * 2 * 4096) as u64;
+                assert_eq!(plan.state_reserve_bytes, (72*MIB + 2*payload) * slots as u64);
+                assert_eq!(plan.host_kv_format, format);
+            }
+        }
+        assert!(plan_host_cache(&g, 4096, 1, false, Some(0), 0, 8*GIB,
+            KvPrecision::F32, KvPlacement::Gpu, None, Format::Q3, 0, 0).is_err());
+        assert!(plan_host_cache(&g, 4096, 1, true, Some(0), 0, 8*GIB,
+            KvPrecision::F32, KvPlacement::Gpu, None, Format::F32, 1024, 0).is_err());
     }
 
     #[test]

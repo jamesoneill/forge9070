@@ -41,6 +41,9 @@ pub struct ServeArgs {
     pub router_config: Option<PathBuf>,
     #[command(flatten)]
     pub backend: BackendArgs,
+    /// Experimental Qwen3 CPU cache. Non-F32 formats are opt-in and lossy.
+    #[arg(long, value_enum, default_value = "f32")]
+    host_kv: crate::host_kv::Format,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -228,7 +231,7 @@ impl ServedModel {
         args: &ServeArgs,
         progress: impl Fn(LoadStep),
     ) -> Result<Arc<Self>> {
-        let model = RuntimeModel::load_with_progress(path, args.ctx, &args.backend, &progress)?;
+        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, 0, false, &progress)?;
         progress(LoadStep::Stage("template", "Preparing the chat template"));
         Self::from_runtime(id, model, args.max_tokens, args.parallel)
     }
@@ -381,6 +384,9 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         args.max_queued_prompt_tokens <= 16_777_216,
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
+    ensure!(args.router_config.is_none() ||
+        (args.host_kv == crate::host_kv::Format::F32),
+        "managed routing does not support host compression, prompt lookup or recurrent checkpoint reservations");
     let mut progress = LoadProgress::default();
     progress.begin();
     let (profile, mut catalogue, loaded, startup_error, desired_model) = control::startup(&mut args)?;

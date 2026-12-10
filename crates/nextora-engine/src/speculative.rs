@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, time::Instant};
 
 pub(crate) const MAX_DRAFT_TOKENS: usize = 32;
+pub(crate) const SERVE_ROW_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_VERIFICATION_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) fn check_block_size(
     tokens: usize,
@@ -111,7 +112,7 @@ impl Window {
         }
     }
 }
-fn lookup(
+pub(crate) fn lookup(
     history: &[u32],
     limit: usize,
     minimum: usize,
