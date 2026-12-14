@@ -69,6 +69,7 @@ jobs:
           python scripts/test-iq4-pair.py
           python scripts/test-overlap-upload.py
           python scripts/test-q3-kv.py
+          python scripts/test-q3-probe.py
           python scripts/test-qwen4-geometry.py
           python scripts/test-residual-rms.py
           python scripts/test-session-journal.py
@@ -153,6 +154,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Check portable GPU validation helpers
+        run: |
+          python scripts/test-q3-probe.py
+          python scripts/test-benchmark-radeon-grid.py
       - name: Install the pinned Rust toolchain
         run: |
           NEXTORA_TOOLCHAIN="$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"

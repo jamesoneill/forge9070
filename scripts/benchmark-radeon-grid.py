@@ -93,8 +93,11 @@ def validate_grid(grid, expected_host):
                 "selected adapter or driver changed after preflight")
         require(answers.setdefault(ctx, identity["greedy_checksum_hex"]) == identity["greedy_checksum_hex"],
                 "greedy answer changed across concurrency levels")
+        # Context capacity changes in this sweep. The checkpoint's other model
+        # properties must agree across every invocation of the same binary.
+        geometry = {k: v for k, v in identity["model_config"].items() if k != "context_length"}
         shared = (details, identity["model_shards"], identity["prompt_sha256"], identity["engine_version"],
-                  identity["kv_placement"], w["decode_steps"], w["threads"], w["reps"])
+                  identity["kv_placement"], geometry, w["decode_steps"], w["threads"], w["reps"])
         if fixed is None:
             fixed = shared
         require(shared == fixed, "mixed host, model or workload evidence")

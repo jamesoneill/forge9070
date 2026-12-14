@@ -73,6 +73,20 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "across concurrency"):
             g.validate_grid(a, "windows")
 
+    def test_model_geometry_must_stay_constant_across_the_sweep(self):
+        a = grid()
+        for report in a["runs"]:
+            report["native"]["raw"]["model_config"].update(embedding_length=128, head_count=4)
+        g.validate_grid(a, "windows")
+        for field in ("embedding_length", "head_count"):
+            with self.subTest(field=field):
+                config = a["runs"][1]["native"]["raw"]["model_config"]
+                original = config[field]
+                config[field] = original * 2
+                with self.assertRaisesRegex(ValueError, "mixed host, model or workload"):
+                    g.validate_grid(a, "windows")
+                config[field] = original
+
     def test_preflight_rejects_wrong_output_before_benchmarking(self):
         fixture = Path("model.gguf").resolve()
         raw = grid()["runs"][0]["native"]["raw"]

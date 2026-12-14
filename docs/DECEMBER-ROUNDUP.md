@@ -1,6 +1,14 @@
-# Nextora engineering roundup for 11–12 December 2026
+# Nextora engineering roundup for 11–14 December 2026
 
 The base is [PR #38](https://github.com/jamesoneill/forge9070/pull/38) at `3a51237c4418357d1e41d8493fdd64648dcb1546`. It already combines [22 development branches](WORKSTREAMS.md) and the reconciled content of #36. The changes here build on that integration. Applying #36 again would duplicate the Messages implementation. The separate #36 branch still has its own merge conflict.
+
+## Integration and evidence
+
+The six follow-up commits are published on `nextora/december-roundup` in [PR #41](https://github.com/jamesoneill/forge9070/pull/41), targeting `nextora/integration`. The original published tree is `b1c11a1debc3f623a7d035d7a5e6653e5156ba9e`; subsequent review fixes remain in that same PR. Main-branch merge stays with Jamie.
+
+Three agents reviewed the runtime drain and idle-state lifecycle, GPU memory accounting, and the Vulkan and benchmark validators. The saved baseline recorded 83 passing offline tests, three compiled experimental shaders and five Q3 attention comparisons on SwiftShader. These are synthetic correctness checks. The PR's current CI checks are the authoritative native build and execution results for its current head. The Windows and Linux native jobs publish their JSON reports as workflow artifacts.
+
+The remaining hardware work is to capture the matched RX 9070 XT grids below and check trained-model output quality. Q3 production integration, native Qwen4 FP8/MTP/vision, and trained DFlash2 validation remain separate workstreams in [the branch index](WORKSTREAMS.md). This roundup does not establish those results.
 
 ## What changed
 
@@ -21,7 +29,7 @@ For a Qwen3.8 Vulkan model, start with both prefetch settings unset. The existin
 
 The worker can have one active and one queued hint. It uses existing bounded cache reservations, positional reads and buffered fallback. A full queue skips a hint. It cannot identify the storage medium or transfer weights directly to VRAM. Watch `runtime.execution.memory.predictive_host_prefetch` for bytes loaded, queue skips, budget skips and failures. Use `runtime.expert_cache` to distinguish direct reads from buffered fallback. Higher read frequency can increase contention. A full host cache may leave no room for prefetch.
 
-For a single-model server, `NEXTORA_TRIM_IDLE_SESSIONS=1` enables selective removal under host memory pressure. Each one-second sample adds back reclaimable expert bytes before comparing available memory with the configured OS margin, subject to a 512 MiB floor. After three consecutive low samples the server tries to release one reset state or the oldest completed sequence. This can increase the next prompt's computation. Active leases remain outside the idle pool. Router mode keeps its existing model eviction policy.
+For a single-model server, `NEXTORA_TRIM_IDLE_SESSIONS=1` enables selective removal under host memory pressure. Each one-second sample adds back reclaimable expert bytes before comparing available memory with the configured OS margin, subject to a 512 MiB floor. After three consecutive low samples the server tries to release one reset state or the oldest completed sequence. Fresh sequence allocation waits until those buffers are released, while other cached sequences remain reusable. This can increase the next prompt's computation. Active leases remain outside the idle pool. Router mode keeps its existing model eviction policy.
 
 ## Windows and WSL2 on one Radeon
 
@@ -49,4 +57,4 @@ Copy the two reports to one directory and run
 python3 scripts/benchmark-radeon-grid.py compare --windows windows-grid.json --wsl2 wsl2-grid.json --output comparison.json
 ```
 
-A mismatched device, changed answer, missing cell or unexpected occupancy invalidates the comparison. Capture and comparison both refuse to replace existing outputs. A complete result measures rates for a specified workload. It cannot prove physical board identity, source identity or trained model quality.
+A mismatched device, changed answer, missing cell or unexpected occupancy invalidates the comparison. Model geometry must agree across the sweep apart from the requested context capacity. Capture and comparison both refuse to replace existing outputs. A complete result measures rates for a specified workload. It cannot prove physical board identity, source identity or trained model quality.

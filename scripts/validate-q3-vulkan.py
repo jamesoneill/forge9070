@@ -52,6 +52,8 @@ class Layout:
 
 
 def compare(label, actual, reference):
+    if len(actual) < len(reference):
+        raise AssertionError(f"{label} output is shorter than the reference")
     peak = 0.0
     for i, value in enumerate(actual):
         want = reference[i] if i < len(reference) else PAD
@@ -124,6 +126,13 @@ def check_case(code, device, expected_device, heads, kv_heads, dim, tokens):
         extremes = ([10000.] + [-10000.] * (tokens-1) + [math.nan]*3) * heads
         expected = ([1.] + [0.] * (tokens-1) + [PAD]*3) * heads
         compare("stable softmax", layout.dispatch(gpu, 6, extremes), expected)
+        equal = ([10000.] * tokens + [math.nan]*3) * heads
+        uniform = ([1.0/tokens] * tokens + [PAD]*3) * heads
+        compare("equal-score softmax", layout.dispatch(gpu, 6, equal), uniform)
+        # Invalid occupied inputs set status. NaN padding above remains unread.
+        layout.dispatch(gpu, 4, [math.nan] * (heads*dim), expected_status=1)
+        layout.dispatch(gpu, 6, [math.inf] * (heads*stride), expected_status=1)
+        layout.dispatch(gpu, 5, [math.nan] * (heads*stride), expected_status=1)
         bad = [0.] * (2*width)
         for invalid, flag in [(math.nan, 1), (math.inf, 1), (196513., 2)]:
             bad[-1] = invalid

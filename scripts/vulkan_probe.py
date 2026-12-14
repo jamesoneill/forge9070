@@ -5,6 +5,7 @@ one compute queue, one descriptor set, coherent mappings and 32-byte pushes.
 """
 import ctypes as ct
 import os
+import struct
 import sys
 from contextlib import ExitStack
 
@@ -51,13 +52,24 @@ def ptr(value):
     return ct.cast(ref(value), Ptr)
 
 
+def check_spirv_header(code):
+    """Check the fixed header before handing a trusted compiler output to Vulkan."""
+    if len(code) < 20 or len(code) % 4:
+        raise ValueError("Expected SPIR-V bytecode with a complete five-word header")
+    magic, version, _, bound, schema = struct.unpack_from("<5I", code)
+    if magic != 0x07230203 or bound == 0 or schema != 0:
+        raise ValueError("Invalid SPIR-V header")
+    if version not in (0x10000, 0x10100, 0x10200, 0x10300):
+        raise ValueError("The probe's Vulkan 1.1 target supports SPIR-V 1.0 through 1.3")
+    return version
+
+
 class Probe(ExitStack):
     def __init__(self, code, sizes, index=0):
         super().__init__()
         if sys.byteorder != "little" or ct.sizeof(Ptr) != 8:
             raise RuntimeError("Requires a little-endian 64-bit Python runtime")
-        if not code.startswith(b"\x03\x02\x23\x07") or len(code) % 4:
-            raise ValueError("Expected trusted SPIR-V bytecode")
+        self.spirv_version = check_spirv_header(code)
         self.vk = ct.WinDLL("vulkan-1.dll") if os.name == "nt" else ct.CDLL("libvulkan.so.1")
         try:
             self._setup(code, sizes, index)
@@ -99,7 +111,7 @@ class Probe(ExitStack):
         self._void("GetPhysicalDeviceProperties", adapter, ref(properties))
         self.name = bytes(properties)[20:276].split(b"\0", 1)[0].decode("utf8", "replace")
         api = ct.cast(properties, ct.POINTER(U32))[0]
-        if api < app.api and int.from_bytes(code[4:8], "little") > 0x10000:
+        if api < app.api and self.spirv_version > 0x10000:
             raise RuntimeError("SPIR-V newer than 1.0 requires at least Vulkan 1.1")
         self._void("GetPhysicalDeviceQueueFamilyProperties", adapter, ref(count), None)
         queues = (QueueProperties * count.value)()
