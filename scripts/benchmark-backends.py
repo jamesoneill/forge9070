@@ -100,11 +100,12 @@ def run_json(command, timeout, input_text=None):
     return json.loads(result.stdout, parse_constant=reject_constant)
 
 
-def validate_native(raw, backend, steps, reps, ctx, threads):
+def validate_native(raw, backend, steps, reps, ctx, threads, requests=1):
     require(isinstance(raw, dict) and raw.get("engine") == "nextora-native",
             "unexpected native engine")
     require(raw.get("identical_greedy_checksums") is True, "native determinism gate failed")
-    require(raw.get("concurrent_requests") == 1 and raw.get("repetitions") == reps,
+    require(type(requests) is int and 1 <= requests <= 4 and type(raw.get("concurrent_requests")) is int
+            and raw["concurrent_requests"] == requests and raw.get("repetitions") == reps,
             "native workload changed")
     require(raw.get("decode_steps_per_request") == steps, "native decode length changed")
     require(raw.get("model_config", {}).get("context_length") == ctx, "native context changed")
@@ -114,7 +115,8 @@ def validate_native(raw, backend, steps, reps, ctx, threads):
     samples = raw.get("samples", [])
     require(isinstance(samples, list) and len(samples) == reps, "missing native samples")
     checksums = [sample.get("greedy_checksum") for sample in samples]
-    require(all(isinstance(x, list) and len(x) == 1 and type(x[0]) is int for x in checksums)
+    require(all(isinstance(x, list) and len(x) == requests
+                and all(type(v) is int and 0 <= v < 2**64 and v == x[0] for v in x) for x in checksums)
             and all(x == checksums[0] for x in checksums), "native checksums disagree")
     rates = {}
     for phase in ("prefill", "decode"):

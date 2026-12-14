@@ -140,12 +140,12 @@ def main():
                          and block["id"] and block["input"]=={},events)
             assert_check(delta["type"]=="content_block_delta" and delta["index"]==0
                          and delta["delta"]["type"]=="input_json_delta",events)
-            args=json.loads(delta["delta"]["partial_json"])
-            assert_check(args=={"path":"src/main.rs"},events)
+            tool_input=json.loads(delta["delta"]["partial_json"])
+            assert_check(tool_input=={"path":"src/main.rs"},events)
             assert_check(end=={"type":"content_block_stop","index":0},events)
             check_end(events,1,"tool_use")
             followup={**call_body,"messages":[*body["messages"],
-                {"role":"assistant","content":[{**block,"input":args}]},
+                {"role":"assistant","content":[{**block,"input":tool_input}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":block["id"],
                                            "content":"fn main() {}"}]}]}
             code,reply=api.json_call(request,"/v1/messages",followup)

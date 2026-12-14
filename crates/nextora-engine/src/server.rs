@@ -234,8 +234,11 @@ struct ServedModel {
     model: RuntimeModel,
     default_max_tokens: usize,
     template: ChatTemplate,
+    // Prevent replacement allocation until pressure disposal releases its buffers.
+    sequence_creation: Mutex<()>,
     idle: Mutex<Vec<CachedSequence>>,
     max_sequences: usize,
+    pressure_evictions: AtomicU64,
 }
 impl ServedModel {
     fn load(
@@ -262,7 +265,9 @@ impl ServedModel {
             model,
             default_max_tokens,
             template,
+            sequence_creation: Mutex::new(()),
             idle: Mutex::new(vec![]),
+            pressure_evictions: AtomicU64::new(0),
             max_sequences,
         }))
     }
@@ -277,7 +282,8 @@ impl ServedModel {
         let mut restored = 0;
         let cached = match best {
             Some((i, position)) => {
-                let mut s = idle.swap_remove(i);
+                // Keep idle states ordered by their most recent return to the pool.
+                let mut s = idle.remove(i);
                 if position < s.history.len() {
                     s.snapshots.restore(&mut s.state, position)?;
                     s.history.truncate(position);
@@ -296,12 +302,18 @@ impl ServedModel {
                     s.output = Step::default();
                     s
                 }
-                None => CachedSequence {
-                    state: self.model.new_sequence()?,
-                    snapshots: recurrent::Snapshots::default(),
-                    history: vec![],
-                    output: Step::default(),
-                    cache_salt: None,
+                None => {
+                    // The idle lock precedes the creation lock in both paths.
+                    // A removed pressure victim must finish freeing its buffers
+                    // before allocating a replacement against the same budget.
+                    let _creation = self.sequence_creation.lock().unwrap();
+                    CachedSequence {
+                        state: self.model.new_sequence()?,
+                        snapshots: recurrent::Snapshots::default(),
+                        history: vec![],
+                        output: Step::default(),
+                        cache_salt: None,
+                    }
                 },
             },
         };
@@ -316,7 +328,39 @@ impl ServedModel {
             cacheable: true,
         })
     }
+
+    fn trim_idle_sequence(&self) -> bool {
+        // Use the same idle-then-creation lock order as lease(), with no waiting.
+        // Reused sequences need only the idle lock and can proceed during disposal.
+        let Ok(mut idle) = self.idle.try_lock() else { return false };
+        let Some(index) = idle_victim(idle.iter().map(|s| s.history.len())) else { return false };
+        let Ok(_creation) = self.sequence_creation.try_lock() else { return false };
+        let sequence = idle.remove(index);
+        drop(idle);
+        drop(sequence);
+        self.pressure_evictions.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 }
+// Reclaim idle state only if dropping every unpinned expert would still
+// leave the host below its OS margin for consecutive one-second samples.
+// Future reservations alone do not justify discarding a reusable sequence.
+fn trim_due(samples: &mut u8, available: u64, reclaimable: u64, margin: u64) -> bool {
+    if available.saturating_add(reclaimable) >= margin {
+        *samples = 0;
+        return false;
+    }
+    *samples = samples.saturating_add(1);
+    if *samples < 3 { return false; }
+    *samples = 0;
+    true
+}
+
+fn idle_victim(lengths: impl Iterator<Item = usize>) -> Option<usize> {
+    // Prefer a reset state, then the oldest completed sequence.
+    lengths.enumerate().min_by_key(|(index, len)| (*len != 0, *index)).map(|(index, _)| index)
+}
+
 /// Reuse only complete executed histories inside the same cache namespace.
 fn reusable_prefix(
     history: &[u32],
@@ -511,6 +555,9 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
     let weak = Arc::downgrade(&state);
     std::thread::spawn(move || {
         let mut healthy_samples = 0u8;
+        let trim_enabled = std::env::var_os("NEXTORA_TRIM_IDLE_SESSIONS").is_some_and(|v| v == "1");
+        let mut pressure_samples = 0u8;
+        let mut observed = std::sync::Weak::<ServedModel>::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(server) = weak.upgrade() else { break };
@@ -526,9 +573,14 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
                 healthy_samples = 0;
                 continue;
             };
+            if !observed.ptr_eq(&Arc::downgrade(model)) {
+                pressure_samples = 0;
+                healthy_samples = 0;
+                observed = Arc::downgrade(model);
+            }
             let source = &model.model.source;
-            let Ok(stats) = source.expert_cache_stats() else { continue };
-            let Ok(available) = crate::memory::available_memory() else { continue };
+            let Ok(stats) = source.expert_cache_stats() else { pressure_samples = 0; continue };
+            let Ok(available) = crate::memory::available_memory() else { pressure_samples = 0; continue };
             let report = model.model.report();
             let initial_ceiling = report["host_memory_plan"]
                 ["expert_cache_capacity_bytes"].as_u64().unwrap_or(0);
@@ -558,6 +610,11 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
             };
             if let Err(error) = apply_expert_cache_target(source, &stats, target) {
                 eprintln!("Forge expert-cache controller: {error:#}");
+            }
+            if trim_enabled && trim_due(&mut pressure_samples, available,
+                stats.resident_bytes.saturating_sub(stats.pinned_bytes) as u64, margin)
+            {
+                model.trim_idle_sequence();
             }
             // No warmup is scheduled on growth; demand fetches fill the cache.
         }
@@ -836,6 +893,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     "runtime": m.as_ref().map(|m| m.model.report()),
                     "admission": admission,
                     "idle_sequences": m.as_ref().map(|m| m.idle.lock().unwrap().len()).unwrap_or(0),
+                    "idle_pressure_evictions": m.as_ref().map(|m| m.pressure_evictions.load(Ordering::Relaxed)).unwrap_or(0),
                     "prefill_chunk_tokens": server.args.prefill_chunk_tokens,
                     "connections": server.connections.load(Ordering::Relaxed),
                     "router": server.router.as_ref().map(|r| r.snapshot()),
@@ -1036,6 +1094,28 @@ fn router_error(stream: &mut TcpStream, error: router::RouterError) -> Result<()
     else { json_response(stream, error.status, &error_value(&error.message)) }
 }
 
+/// Parse only exact unload paths. Unknown or repeated parameters must not
+/// silently turn a requested wait into an immediate administrative operation.
+fn unload_wait(path: &str) -> Option<std::result::Result<Duration, &'static str>> {
+    const MAX_MS: u64 = 30_000;
+    let (route, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
+    if !matches!(route, "/api/router/unload" | "/api/models/unload" | "/models/unload") {
+        return None;
+    }
+    let millis = match query {
+        None | Some("wait=0") => 0,
+        Some("wait=1") => MAX_MS,
+        Some(other) => match other.strip_prefix("wait_ms=")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            Some(ms) if ms <= MAX_MS => ms,
+            _ => return Some(Err("use wait=0, wait=1 or wait_ms=0..30000")),
+        },
+    };
+    Some(Ok(Duration::from_millis(millis)))
+}
+
 /// Router configuration is immutable for a service lifetime. Administrative
 /// model operations affect residency only; they cannot retarget live requests.
 fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: &Request) -> Result<bool> {
@@ -1050,9 +1130,15 @@ fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: 
         json_response(stream, 409, &error_value("router configuration is fixed for this service; edit the router file and restart to change models or runtime settings"))?;
         return Ok(true);
     }
-    if !matches!(path, "/api/router/preload" | "/api/router/unload" | "/api/models/load" | "/api/models/unload") {
-        return Ok(false);
-    }
+    let wait = match unload_wait(path) {
+        Some(Ok(wait)) => Some(wait),
+        Some(Err(message)) => {
+            json_response(stream, 400, &error_value(message))?;
+            return Ok(true);
+        }
+        None if matches!(path, "/api/router/preload" | "/api/models/load") => None,
+        None => return Ok(false),
+    };
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ModelOperation { model: String }
@@ -1063,11 +1149,11 @@ fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: 
             return Ok(true);
         }
     };
-    let result = if matches!(path, "/api/router/unload" | "/api/models/unload") {
-        router.unload(&operation.model)
+    let timeout = server.admission.state.lock().unwrap().timeout;
+    let result = if let Some(wait) = wait {
+        router.unload(&operation.model, stream, wait.min(timeout))
     } else {
-        let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
-        router.preload(&operation.model, stream, deadline)
+        router.preload(&operation.model, stream, Instant::now() + timeout)
     };
     match result {
         Ok(value) => json_response(stream, 200, &value)?,
@@ -1359,6 +1445,21 @@ fn generate(
 mod tests {
     use super::*;
     #[test]
+    fn trimming_requires_sustained_pressure_after_reclaimable_experts() {
+        let mut streak = 0;
+        assert!(!trim_due(&mut streak, 20, 79, 100));
+        assert!(!trim_due(&mut streak, 20, 80, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, u64::MAX, 10, 100));
+        assert_eq!(idle_victim([].into_iter()), None);
+        assert_eq!(idle_victim([50, 0, 0].into_iter()), Some(1));
+        assert_eq!(idle_victim([50, 20, 5].into_iter()), Some(0));
+    }
+
+    #[test]
     fn cache_controller_reclaims_released_leases_at_an_unchanged_target() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen3moe.gguf");
@@ -1393,6 +1494,25 @@ mod tests {
         assert_eq!(recovered.capacity_bytes, capacity);
         assert_eq!(recovered.resident_bytes, 0);
         assert_eq!(recovered.payload_bytes_read, before.payload_bytes_read);
+    }
+
+    #[test]
+    fn unload_paths_and_bounds_are_exact() {
+        for path in ["/models/unload", "/api/models/unload", "/api/router/unload"] {
+            let parse = |query: &str| unload_wait(&format!("{path}{query}")).unwrap();
+            assert_eq!(parse(""), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait=0"), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait_ms=0"), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait=1"), Ok(Duration::from_secs(30)));
+            assert_eq!(parse("?wait_ms=30000"), Ok(Duration::from_secs(30)));
+            assert_eq!(parse("?wait_ms=10"), Ok(Duration::from_millis(10)));
+            for bad in ["?", "?wait=true", "?wait=0&wait=1", "?wait_ms=+5", "?wait_ms=-1",
+                        "?wait_ms=", "?wait_ms=30001", "?wait_ms=18446744073709551616"] {
+                assert!(parse(bad).is_err(), "{bad}");
+            }
+        }
+        assert!(unload_wait("/api/models/load?wait=1").is_none());
+        assert!(unload_wait("/models/unload/extra?wait=1").is_none());
     }
 
     #[test]

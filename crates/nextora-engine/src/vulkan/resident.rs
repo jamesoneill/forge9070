@@ -181,6 +181,7 @@ pub struct GpuSequence {
     residual: Arc<Buffer>,
     sparse: Option<SparseSequence>,
     kv_capacity: usize,
+    gpu_kv_growth: Option<super::hybrid::KvGrowthLease>,
     kv_operations: Vec<std::ops::Range<usize>>,
     rope: Option<RopeTables>,
     project: Vec<GraphOp>,
@@ -396,6 +397,25 @@ fn decode_q4_64_prefix(bytes: &[u8], rows: usize, width: usize) -> Result<Vec<f3
     Ok(decoded)
 }
 
+// One descriptor set per recorded operation. Budget for every possible
+// activation quantisation, even if consecutive matrix calls share one.
+// Sparse tail experts use their own command pools.
+fn graph_descriptor_bound(
+    layers: usize, banked: usize, moe: bool, fast: bool, fused: bool,
+) -> Result<usize> {
+    ensure!(banked <= layers && (moe || banked == 0), "invalid expert bank count");
+    let matrix = if fast { 2 } else { 1 };
+    // Input norm, Q/K/V, head transforms, KV store, two attention passes,
+    // output projection, residual, FFN norm, final residual.
+    let common = 1 + 3 * matrix + (if fused { 2 } else { 4 }) + 1 + 2 + matrix + 3;
+    let per_layer = common + if moe { matrix + 1 } else { 3 * matrix + 1 };
+    let bank_extra = 3 * matrix + 2; // gate/up/down, activation and weighted sum
+    layers.checked_mul(per_layer)
+        .and_then(|n| n.checked_add(banked.checked_mul(bank_extra)?))
+        .and_then(|n| n.checked_add(2 + matrix)) // embedding, output norm and projection
+        .context("graph descriptor bound overflow")
+}
+
 fn bindings(
     dummy: &Arc<Buffer>,
     weight: &Arc<Buffer>,
@@ -544,6 +564,14 @@ impl KvMemoryPlan {
             current = crate::memory::next_kv_capacity(current, self.bytes_per_token, context);
         }
         current
+    }
+
+    fn next_growth_bytes(&self, current: usize, context: usize) -> u64 {
+        if current >= context { return 0; }
+        let next = crate::memory::next_kv_capacity(current, self.bytes_per_token, context);
+        // One old buffer can overlap the final allocation during migration.
+        self.bytes_per_token.saturating_mul((next - current) as u64)
+            .saturating_add((self.row_bytes as u64).saturating_mul(current as u64))
     }
 
     // While some buffers are still small, their unallocated growth pays for
@@ -947,9 +975,7 @@ impl GpuModel {
         let mut stats = self.device.stats();
         stats["resident_weight_payload_bytes"] = json!(self.weight_bytes);
         stats["kv_precision"] = json!(self.device.kv_precision.as_str());
-        stats["fused_head_norm_rope"] = json!(
-            self.device.fused_head_norm_rope() && self.config.head_dim == 128 && self.rope_frequencies.is_none()
-        );
+        stats["fused_head_norm_rope"] = json!(self.use_fused_head_transform());
         stats["kv_growths"] = json!(self.kv_growths.load(Ordering::Relaxed));
         stats["kv_migration_bytes"] = json!(self.kv_migration_bytes.load(Ordering::Relaxed));
         stats["kv_migration_submissions"] = json!(self.kv_migration_submissions.load(Ordering::Relaxed));
@@ -1144,6 +1170,12 @@ impl GpuModel {
             Dynamic::Fixed,
         )
     }
+    fn use_fused_head_transform(&self) -> bool {
+        self.device.fused_head_norm_rope()
+            && self.config.head_dim == 128
+            && self.rope_frequencies.is_none()
+    }
+
     pub fn new_sequence(&self) -> Result<GpuSequence> {
         let c = &self.config;
         let compact = self.device.kv_precision.is_compact();
@@ -1153,14 +1185,11 @@ impl GpuModel {
         } else {
             c.context_length
         };
-        let mut commands = Commands::new(
-            Arc::clone(&self.device),
-            c.block_count
-                .checked_mul(if self.device.fast_math { 40 } else { 24 })
-                .and_then(|n| n.checked_add(self.banks.layers().checked_mul(7)?))
-                .and_then(|n| n.checked_add(8))
-                .context("graph descriptor bound overflow")?,
+        let fused = self.use_fused_head_transform();
+        let descriptor_bound = graph_descriptor_bound(
+            c.block_count, self.banks.layers(), c.expert_count > 0, self.device.fast_math, fused,
         )?;
+        let mut commands = Commands::new(Arc::clone(&self.device), descriptor_bound)?;
         let storage = |n: usize| {
             let bytes = float_bytes(n)?;
             if let Some(cache) = &self.cache {
@@ -1366,7 +1395,6 @@ impl GpuModel {
                 (&query, c.head_count, "attn_q_norm"),
                 (&key, c.head_count_kv, "attn_k_norm"),
             ];
-            let fused = self.device.fused_head_norm_rope() && c.head_dim == 128 && rope.is_none();
             // Q and K are independent until attention. Group their normalizations
             // together, then their rotations, when using the separate kernels.
             for (buffer, heads, norm_name) in heads_to_rotate {
@@ -1839,6 +1867,11 @@ impl GpuModel {
                     .fetch_max(peak, Ordering::Relaxed);
             }
         }
+        let gpu_kv_growth = if ram { None } else {
+            self.cache.as_ref().map(|cache| {
+                cache.reserve_kv_growth(self.kv_plan.next_growth_bytes(kv_capacity, c.context_length))
+            }).transpose()?
+        };
         Ok(GpuSequence {
             commands,
             owner: Arc::clone(&self.owner),
@@ -1849,6 +1882,7 @@ impl GpuModel {
             residual,
             sparse,
             kv_capacity,
+            gpu_kv_growth,
             kv_operations,
             rope,
             project,
@@ -2348,6 +2382,9 @@ impl GpuModel {
             first += count;
         }
         s.kv_capacity = capacity;
+        if let Some(lease) = &mut s.gpu_kv_growth {
+            lease.update(self.kv_plan.next_growth_bytes(capacity, self.context()))?;
+        }
         self.kv_growths.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -3322,6 +3359,35 @@ impl GpuModel {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn prompt_headroom_counts_only_incremental_kv_plus_one_old_row_buffer() {
+        let plan = KvMemoryPlan {
+            row_bytes: 64, bytes_per_token: 1024, full_payload: 600 * 1024,
+            attention_scratch: 4096, growth_overlap: 512 * 64,
+        };
+        assert_eq!(plan.next_growth_bytes(256, 600), 256 * 1024 + 256 * 64);
+        assert_eq!(plan.next_growth_bytes(512, 600), 88 * 1024 + 512 * 64);
+        assert_eq!(plan.next_growth_bytes(600, 600), 0);
+    }
+
+    #[test]
+    fn descriptor_plan_tracks_fusion_banks_and_quantisation() {
+        // Unfused ordinary layers record 15 common operations and 4 dense FFN ops.
+        assert_eq!(graph_descriptor_bound(3, 0, false, false, false).unwrap(), 3 * 19 + 3);
+        // A routed block has 2 additional routing ops, plus 5 per banked layer.
+        assert_eq!(graph_descriptor_bound(3, 1, true, false, false).unwrap(), 3 * 17 + 5 + 3);
+        for (moe, banks) in [(false, 0), (true, 0), (true, 5), (true, 10)] {
+            for fast in [false, true] {
+                let baseline = graph_descriptor_bound(10, banks, moe, fast, false).unwrap();
+                let fused = graph_descriptor_bound(10, banks, moe, fast, true).unwrap();
+                assert_eq!(baseline - fused, 20);
+            }
+        }
+        assert_eq!(graph_descriptor_bound(1, 1, true, true, false).unwrap(), 30 + 4);
+        assert!(graph_descriptor_bound(usize::MAX, 0, true, false, false).is_err());
+        assert!(graph_descriptor_bound(1, 2, true, false, false).is_err());
+    }
     use crate::quant::QuantType;
 
     #[test]

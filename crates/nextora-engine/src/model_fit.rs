@@ -7,7 +7,7 @@ use crate::{gguf::{Gguf, TensorInfo}, quant::QuantType};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::{Value, json};
-use std::{path::PathBuf, collections::BTreeMap};
+use std::{path::PathBuf, collections::BTreeMap, sync::Arc};
 
 const MIB: u64 = 1024 * 1024;
 const MATRIX_OPTIONS: [QuantType; 9] = [
@@ -39,6 +39,9 @@ pub struct ModelFitArgs {
     /// OS/other-process RAM margin for host plan.
     #[arg(long, default_value_t = 4096)]
     pub ram_margin_mib: usize,
+    /// Add validated Qwen3/Qwen3 MoE geometry for scripts/plan-model-fit.py.
+    #[arg(long)]
+    pub resident_grid: bool,
     /// Save a report; neither input GGUF nor its shards are overwritten.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
@@ -147,7 +150,7 @@ fn estimate_candidates(tensors: &BTreeMap<String, TensorInfo>, model_bytes: u64,
 
 fn target_gpu_budget(gpu_mib: Option<u64>, headroom_percent:u8) -> Result<Value> {
     let cap = gpu_mib.map(|x|x.checked_mul(MIB).context("target VRAM bytes overflow")).transpose()?;
-    let safe = cap.map(|n| n / 100 * u64::from(100-headroom_percent));
+    let safe = cap.map(|n| (u128::from(n) * u128::from(100-headroom_percent) / 100) as u64);
     Ok(json!({
         "nominal_capacity_bytes": cap,
         "reserve_percent":headroom_percent,
@@ -158,14 +161,74 @@ fn target_gpu_budget(gpu_mib: Option<u64>, headroom_percent:u8) -> Result<Value>
     }))
 }
 
+/// Keep the standalone planner on the same resident weights, attention and
+/// growth geometry as the Vulkan loader. Validate once with the CPU loader.
+/// No device or live sequence is created.
+fn resident_grid(source: &Arc<Gguf>, requested: usize) -> Result<Value> {
+    use crate::vulkan::{DeviceOptions, GpuModel, KvPrecision};
+    let architecture = source.meta.get("general.architecture").and_then(|v| v.as_str());
+    ensure!(matches!(architecture, Some("qwen3" | "qwen3moe")),
+        "resident grid requires ordinary Qwen3 or Qwen3 MoE");
+    let mut c = crate::model::Model::load(Arc::clone(source), 1)?.config().clone();
+    for t in source.tensors.values() {
+        ensure!(crate::vulkan::supports_quant(t.ty.id()) && t.byte_len <= u32::MAX as usize,
+            "{} exceeds the resident Vulkan format or addressing limits", t.name);
+    }
+    // Default packed graph. Three separate buffers each take the largest
+    // selected stack of their projection kind over all layers (mixed quants).
+    let mut packed = 0u64;
+    let mut routed = 0u64;
+    if c.expert_count > 0 {
+        for kind in ["gate", "up", "down"] {
+            let mut largest = 0u64;
+            for layer in 0..c.block_count {
+                let name = format!("blk.{layer}.ffn_{kind}_exps.weight");
+                let tensor = source.tensors.get(&name).context("missing expert stack")?;
+                ensure!(tensor.byte_len % c.expert_count == 0, "partial expert in {name}");
+                routed = routed.checked_add(u64::try_from(tensor.byte_len)?)
+                    .context("routed expert payload overflow")?;
+                let bytes = (tensor.byte_len / c.expert_count) * c.experts_per_token;
+                largest = largest.max((bytes as u64).div_ceil(4) * 4);
+            }
+            packed = packed.checked_add(largest).context("packed route size overflow")?;
+        }
+    }
+    let mut rows = Vec::new();
+    let mut contexts = vec![4096, 8192, 16384, 32768, 65536, requested];
+    contexts.sort_unstable();
+    contexts.dedup();
+    for context in contexts {
+        if context > c.training_context_length {
+            rows.push(json!({"configured_context_tokens": context, "status": "outside_declared_context"}));
+            continue;
+        }
+        c.context_length = context;
+        for kv_precision in [KvPrecision::F32, KvPrecision::Q4_64] {
+            let opts = DeviceOptions { kv_precision, ..Default::default() };
+            let row = GpuModel::fit_memory_report(&c, source, &opts)?;
+            ensure!(row["requested_gpu_expert_bank_layers"] == 0 && row["requested_ram_expert_bank_layers"] == 0,
+                "resident grid requires expert banks disabled");
+            rows.push(row);
+        }
+    }
+    Ok(json!({
+        "training_context_tokens":c.training_context_length, "routed_expert_bytes":routed,
+        "embedding":c.embedding_length, "heads":c.head_count, "kv_heads":c.head_count_kv,
+        "head_dim":c.head_dim, "vocab":c.vocab_size, "experts":c.expert_count,
+        "selected":c.experts_per_token, "packed_route_bytes":packed,
+        "ffn":if c.expert_count > 0 { c.expert_feed_forward_length } else { c.feed_forward_length },
+        "scaled_rope":c.rope_scaling.is_some(), "rows":rows,
+    }))
+}
+
 pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
     ensure!((128..=1048576).contains(&args.ctx), "ctx must be 128..=1048576");
     ensure!((1..=4).contains(&args.requests), "requests must be 1..=4");
     ensure!((5..=50).contains(&args.gpu_headroom_percent), "GPU headroom percentage must be in 5..=50");
     ensure!(args.target_vram_mib.is_none_or(|x| x>0), "target VRAM must be positive");
     ensure!(args.target_file_mib.is_none_or(|x| x>0), "target GGUF file size must be positive");
-    let model=Gguf::open(&args.model)
-        .context("parse a complete supported GGUF shard set; unsupported quantization formats are not silently converted")?;
+    let model=Arc::new(Gguf::open(&args.model)
+        .context("parse a complete supported GGUF shard set; unsupported quantization formats are not silently converted")?);
     let payload=u64::try_from(model.tensor_bytes())?;
     let mapped=u64::try_from(model.mapped_bytes())?;
     let desired=args.target_file_mib.map(|n|n.checked_mul(MIB).context("target file size overflow")).transpose()?;
@@ -175,9 +238,9 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
     let hardware=crate::runtime::hardware_report();
     let eligible=hardware["adapters"].as_array().into_iter().flatten()
         .filter(|a|a["compatible"].as_bool()==Some(true) && a["software"].as_bool()==Some(false))
-        .filter_map(|a|a["largest_usable_device_local_heap_bytes"].as_u64())
-        .max();
-    let nominal_mib=args.target_vram_mib.or(eligible.map(|n|n/MIB));
+        .max_by_key(|a|a["largest_usable_device_local_heap_bytes"].as_u64());
+    let nominal_mib=args.target_vram_mib.or_else(||eligible
+        .and_then(|a|a["largest_usable_device_local_heap_bytes"].as_u64()).map(|n|n/MIB));
     // Host planner is an arithmetic bound for the current architecture, not
     // the same as GPU residency. Return failures as evidence rather than
     // turning any failure into a "needs more RAM" shopping recommendation.
@@ -188,7 +251,14 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
         .map(|p|json!({"status":"planned","details":p}))
         .unwrap_or_else(|e|json!({"status":"not_available","reason":format!("{e:#}")}))
     } else { json!({"status":"not_available","reason":"architecture has no enabled resident Vulkan graph"}) };
-    let gpu_budget=target_gpu_budget(nominal_mib,args.gpu_headroom_percent)?;
+    let mut gpu_budget=target_gpu_budget(nominal_mib,args.gpu_headroom_percent)?;
+    // Never apply this machine's physical budget to a hypothetical adapter.
+    if args.target_vram_mib.is_none() && let Some(adapter) = eligible {
+        gpu_budget["adapter_index"] = adapter["index"].clone();
+        gpu_budget["fit_allocation_budget_bytes"] = adapter["fit_allocation_budget_bytes"].clone();
+        gpu_budget["physical_snapshot_available"] = adapter["memory_budget_extension_available"].clone();
+    }
+    let grid = args.resident_grid.then(|| resident_grid(&model, args.ctx)).transpose()?;
     let classification=if !native_arch {
         "unsupported_native_architecture"
     } else if gpu_budget["nominal_capacity_bytes"].is_null() {
@@ -209,6 +279,7 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
         "requested_context_tokens":args.ctx,
         "active_request_slots":args.requests,
         "gpu":gpu_budget,
+        "resident_grid":grid,
         "host_cpu_state_reserve_plan":host_plan,
         "host_gpu_state_reserve_plan":gpu_plan,
         "hypothetical_file_quantizations":theoretical,
@@ -220,7 +291,7 @@ pub fn evaluate(args: &ModelFitArgs) -> Result<Value> {
             "Looped Inkling models need loop scheduling, per-pass attention/recurrent state and independent CPU/Vulkan parity before native support can be claimed"
         ],
         "limitations":[
-            "This command does not quantize weights, download files, load a model, allocate VRAM or generate text",
+            "This command does not quantize weights, download files, allocate VRAM or generate text. The optional resident grid validates the checkpoint with the CPU loader",
             "Quantization candidates are tensor-layout size estimates, not optimal error-minimising recipes or measured quality",
             "Expert-cache sizing and GPU state placement are runtime/architecture-dependent",
             "Vulkan heap size is nominal and cannot establish presently free memory, driver compatibility or stable compute",
@@ -273,5 +344,20 @@ mod tests {
     #[test]
     fn overflow_never_creates_fictitious_size_or_gpu_budget() {
         assert!(target_gpu_budget(Some(u64::MAX),20).is_err());
+    }
+
+    #[test]
+    fn resident_grid_uses_native_geometry_and_skips_unsupported_lengths() {
+        for (name, moe) in [("tiny-qwen3.gguf", false), ("tiny-qwen3moe.gguf", true)] {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name);
+            let g = Arc::new(Gguf::open(path).unwrap());
+            let grid = resident_grid(&g, 16).unwrap();
+            let rows = grid["rows"].as_array().unwrap();
+            assert_eq!(rows[0]["configured_context_tokens"], 16);
+            assert_eq!(rows[0]["kv_precision"], "F32");
+            assert_eq!(rows[1]["kv_precision"], "Q4_64");
+            assert_eq!(grid["packed_route_bytes"].as_u64().unwrap() > 0, moe);
+            assert!(rows.iter().any(|r| r["status"] == "outside_declared_context"));
+        }
     }
 }

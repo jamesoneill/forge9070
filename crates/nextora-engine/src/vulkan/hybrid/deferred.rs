@@ -135,8 +135,7 @@ impl GpuMatvecExecutor {
             if batch.admit {
                 state.publish_upload(key, buffer, true);
             } else {
-                let free_capacity = self.device.reserved() <= self.device.budget.saturating_mul(9) / 10;
-                state.finish_prefill_upload(key, buffer, free_capacity);
+                state.finish_prefill_upload(key, buffer, self.prompt_room());
             }
         }
         Ok(())

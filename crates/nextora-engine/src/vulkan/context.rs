@@ -515,7 +515,8 @@ fn describe(adapter: &Adapter, index: usize, options: &DeviceOptions) -> Value {
     let reasons = adapter.rejection_reasons(options);
     json!({"index":index,"name":unsafe{CStr::from_ptr(p.device_name.as_ptr())}.to_string_lossy(),
         "vendor_id":p.vendor_id,"device_id":p.device_id,"type":format!("{:?}",p.device_type),
-        "vulkan_version":api(p.api_version),"software":software(p),"compute_queue":adapter.compute_queue,
+        "vulkan_version":api(p.api_version),"driver_version_raw":p.driver_version,
+        "software":software(p),"compute_queue":adapter.compute_queue,
         "device_local_heaps_bytes":memory.memory_heaps[..memory.memory_heap_count as usize].iter()
             .filter(|h|h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h|h.size).collect::<Vec<_>>(),
         "largest_usable_device_local_heap_bytes":adapter.largest_usable_heap(),

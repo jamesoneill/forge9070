@@ -75,14 +75,19 @@ def inspect(report, host):
             if k != "kv_precision") and 3 <= w["reps"] <= 100 and w["threads"] <= 1024
             and w["prompt_tokens"] + w["decode_steps"] <= w["native_context_capacity"] <= 1048576,
             "invalid native workload")
+    requests = report["workload"].get("concurrent_requests", 1)
+    target = report["workload"].get("bench_prompt_tokens")
+    require(type(requests) is int and 1 <= requests <= 4, "invalid concurrency")
+    require(target is None or (type(target) is int and target == w["prompt_tokens"]), "invalid prompt occupancy")
+    w.update(concurrent_requests=requests, bench_prompt_tokens=target)
     native = report["native"]
     require(isinstance(native, dict), "missing native run")
     raw = native["raw"]
     validated = lab.validate_native(raw, "vulkan", w["decode_steps"], w["reps"],
-                                    w["native_context_capacity"], w["threads"])
+                                    w["native_context_capacity"], w["threads"], requests)
     require(native == validated and validated["prompt_tokens"] == w["prompt_tokens"],
             "inconsistent native report")
-    require(raw["warmup_iterations_excluded"] == 1 and raw["bench_prompt_tokens"] is None
+    require(raw["warmup_iterations_excluded"] == 1 and raw["bench_prompt_tokens"] == target
             and 0 <= validated["greedy_checksum"] < 2**64, "unexpected native benchmark mode")
     runtime = raw["runtime"]
     adapter = validated["adapter"]
@@ -103,7 +108,7 @@ def inspect(report, host):
     for sample in raw["samples"]:
         for phase, units in (("prefill", "tokens"), ("decode", "steps")):
             count = w["prompt_tokens" if phase == "prefill" else "decode_steps"]
-            expected = count / lab.positive(sample[phase + "_seconds"], phase + " duration")
+            expected = count * requests / lab.positive(sample[phase + "_seconds"], phase + " duration")
             rate = sample[f"aggregate_{phase}_{units}_per_second"]
             require(math.isclose(rate, expected, rel_tol=1e-8), "inconsistent native " + phase + " rate")
     identity = {"workload": w, "prompt_sha256": digest(report["prompt_sha256"]),
@@ -113,6 +118,8 @@ def inspect(report, host):
                 "greedy_checksum_hex": f'{validated["greedy_checksum"]:016x}'}
     details = {"host": os_info, "adapter": adapter["name"], "vulkan_version": adapter["vulkan_version"],
                "driver_note": report["driver_note"], "binary_sha256": digest(report["executables"]["nextora"]["sha256"])}
+    if "driver_version_raw" in adapter:
+        details["driver_version_raw"] = adapter["driver_version_raw"]
     return identity, details, validated["rates"]
 
 
