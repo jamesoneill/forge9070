@@ -35,7 +35,7 @@ An explicit unload may release a pinned model and is safe to repeat.
 The deadline bounds the wait for the model to become idle. Once eviction starts,
 the server finishes dropping idle sequences and model resources before replying.
 When predictive prefetch is enabled, shutdown waits for the worker to finish
-any active disk read and exit. That read and driver teardown can extend the
+its bounded pending reads and exit. Those reads and driver teardown can extend the
 response time beyond the idle deadline. Shared Vulkan device allocations and OS
 file caches may remain. A later request can load the same ID again.
 

@@ -234,6 +234,8 @@ struct ServedModel {
     model: RuntimeModel,
     default_max_tokens: usize,
     template: ChatTemplate,
+    // Prevent replacement allocation until pressure disposal releases its buffers.
+    sequence_creation: Mutex<()>,
     idle: Mutex<Vec<CachedSequence>>,
     max_sequences: usize,
     pressure_evictions: AtomicU64,
@@ -263,6 +265,7 @@ impl ServedModel {
             model,
             default_max_tokens,
             template,
+            sequence_creation: Mutex::new(()),
             idle: Mutex::new(vec![]),
             pressure_evictions: AtomicU64::new(0),
             max_sequences,
@@ -299,12 +302,18 @@ impl ServedModel {
                     s.output = Step::default();
                     s
                 }
-                None => CachedSequence {
-                    state: self.model.new_sequence()?,
-                    snapshots: recurrent::Snapshots::default(),
-                    history: vec![],
-                    output: Step::default(),
-                    cache_salt: None,
+                None => {
+                    // The idle lock precedes the creation lock in both paths.
+                    // A removed pressure victim must finish freeing its buffers
+                    // before allocating a replacement against the same budget.
+                    let _creation = self.sequence_creation.lock().unwrap();
+                    CachedSequence {
+                        state: self.model.new_sequence()?,
+                        snapshots: recurrent::Snapshots::default(),
+                        history: vec![],
+                        output: Step::default(),
+                        cache_salt: None,
+                    }
                 },
             },
         };
@@ -318,6 +327,19 @@ impl ServedModel {
             cache_salt: cache_salt.map(str::to_owned),
             cacheable: true,
         })
+    }
+
+    fn trim_idle_sequence(&self) -> bool {
+        // Use the same idle-then-creation lock order as lease(), with no waiting.
+        // Reused sequences need only the idle lock and can proceed during disposal.
+        let Ok(mut idle) = self.idle.try_lock() else { return false };
+        let Some(index) = idle_victim(idle.iter().map(|s| s.history.len())) else { return false };
+        let Ok(_creation) = self.sequence_creation.try_lock() else { return false };
+        let sequence = idle.remove(index);
+        drop(idle);
+        drop(sequence);
+        self.pressure_evictions.fetch_add(1, Ordering::Relaxed);
+        true
     }
 }
 // Reclaim idle state only if dropping every unpinned expert would still
@@ -592,16 +614,7 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
             if trim_enabled && trim_due(&mut pressure_samples, available,
                 stats.resident_bytes.saturating_sub(stats.pinned_bytes) as u64, margin)
             {
-                // Never wait behind allocation, revoke a lease or drop GPU
-                // buffers while holding the idle list lock.
-                let victim = model.idle.try_lock().ok().and_then(|mut idle| {
-                    let index = idle_victim(idle.iter().map(|s| s.history.len()))?;
-                    Some(idle.remove(index))
-                });
-                if let Some(sequence) = victim {
-                    drop(sequence);
-                    model.pressure_evictions.fetch_add(1, Ordering::Relaxed);
-                }
+                model.trim_idle_sequence();
             }
             // No warmup is scheduled on growth; demand fetches fill the cache.
         }
