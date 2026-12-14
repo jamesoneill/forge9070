@@ -13,7 +13,7 @@ use ash::vk;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
 };
 
 mod deferred;
@@ -107,6 +107,36 @@ struct State {
 pub struct GpuMatvecExecutor {
     device: Arc<Device>,
     state: Mutex<State>,
+    next_kv_growth: Arc<AtomicU64>,
+}
+
+/// Only the incremental peak of the next GPU KV migration belongs here.
+/// Current KV, compute buffers and fixed weights already count as live bytes.
+#[derive(Debug)]
+pub(super) struct KvGrowthLease {
+    total: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl KvGrowthLease {
+    pub(super) fn update(&mut self, bytes: u64) -> Result<()> {
+        self.total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            total.checked_sub(self.bytes)?.checked_add(bytes)
+        }).map_err(|_| anyhow::anyhow!("GPU KV growth accounting overflow"))?;
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for KvGrowthLease {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn prompt_ceiling(budget: u64, next_growth: u64) -> u64 {
+    // Use the larger allowance, since the normal 10% includes future KV.
+    budget.saturating_sub(next_growth.max(budget.div_ceil(10)))
 }
 
 impl State {
@@ -215,7 +245,19 @@ impl GpuMatvecExecutor {
         Ok(Self {
             device: Device::new(&options)?,
             state: Mutex::new(State::default()),
+            next_kv_growth: Arc::new(AtomicU64::new(0)),
         })
+    }
+    pub(super) fn reserve_kv_growth(&self, bytes: u64) -> Result<KvGrowthLease> {
+        let mut lease = KvGrowthLease { total: Arc::clone(&self.next_kv_growth), bytes: 0 };
+        lease.update(bytes)?;
+        Ok(lease)
+    }
+
+    fn prompt_room(&self) -> bool {
+        self.device.reserved() <= prompt_ceiling(
+            self.device.budget, self.next_kv_growth.load(Ordering::Relaxed),
+        )
     }
     pub(crate) fn device(&self) -> Arc<Device> {
         Arc::clone(&self.device)
@@ -492,11 +534,8 @@ impl GpuMatvecExecutor {
             .uploads
             .fetch_add(copied_total as u64, Ordering::Relaxed);
         state.counts.batch_uploads += 1;
-        // Preserve at least 10% of the owned budget for future transient
-        // working sets and sequence allocations. This changes admission only,
-        // so a miss can still execute transiently above the soft ceiling.
-        let retain_prefill = cache_free_prefill
-            && self.device.reserved() <= self.device.budget.saturating_mul(9) / 10;
+        // Admission only. Misses can still execute transiently above the soft ceiling.
+        let retain_prefill = cache_free_prefill && self.prompt_room();
         for (i, buffer) in pending {
             if admit {
                 state.publish_upload(tensors[i].cache_key(), buffer, true);
@@ -517,6 +556,12 @@ impl GpuMatvecExecutor {
         match self.state.lock() {
             Ok(s) => {
                 report["execution"] = json!("hybrid_cpu_state_gpu_projections");
+                let growth = self.next_kv_growth.load(Ordering::Relaxed);
+                let ceiling = prompt_ceiling(self.device.budget, growth);
+                report["next_gpu_kv_growth_bytes"] = json!(growth);
+                report["prefill_live_allocation_ceiling_bytes"] = json!(ceiling);
+                report["prefill_cache_growth_room_bytes"] =
+                    json!(ceiling.saturating_sub(self.device.reserved()));
                 report["cached_packed_weight_bytes"] = json!(s.cached_payload());
                 report["pinned_dense_bytes"] = json!(s.pinned_payload());
                 report["cached_tensors"] = json!(s.cache.len());
@@ -1195,6 +1240,28 @@ impl MatvecExecutor for GpuMatvecExecutor {
 #[cfg(test)]
 mod recency_tests {
     use super::*;
+
+    #[test]
+    fn next_kv_growth_replaces_each_live_sequence_allowance_and_releases_on_drop() {
+        let total = Arc::new(AtomicU64::new(0));
+        let mut first = KvGrowthLease { total: Arc::clone(&total), bytes: 0 };
+        first.update(120).unwrap();
+        {
+            let mut second = KvGrowthLease { total: Arc::clone(&total), bytes: 0 };
+            second.update(230).unwrap();
+            assert_eq!(prompt_ceiling(1000, total.load(Ordering::Relaxed)), 650);
+            first.update(200).unwrap();
+            assert_eq!(total.load(Ordering::Relaxed), 430);
+            assert!(first.update(u64::MAX).is_err());
+            assert_eq!(total.load(Ordering::Relaxed), 430);
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 200);
+        first.update(0).unwrap();
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+        assert_eq!(prompt_ceiling(1000, 0), 900);
+        assert_eq!(prompt_ceiling(1000, 20), 900);
+        assert_eq!(prompt_ceiling(1000, 1200), 0);
+    }
 
     fn key(offset: u64) -> TensorKey {
         TensorKey { model: 1, shard: 0, offset, length: 1, quantization: 0 }
