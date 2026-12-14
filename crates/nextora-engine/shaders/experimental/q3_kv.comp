@@ -73,12 +73,33 @@ float reduceSum(float x) {
     }
     return scratch[0];
 }
+// (1,heads,1), a=scores, c=probabilities. Keep padded lanes untouched.
+// The occupied prefix contains only visible tokens for a single decode step.
+void softmaxRow(uint head, uint lane) {
+    uint base=head*p.stride;
+    float peak=-3.402823466e38;
+    for(uint i=lane;i<p.tokens;i+=128u) peak=max(peak,checked(a[base+i]));
+    scratch[lane]=peak;
+    barrier();
+    for(uint s=64u;s>0u;s>>=1u) {
+        if(lane<s) scratch[lane]=max(scratch[lane],scratch[lane+s]);
+        barrier();
+    }
+    peak=scratch[0];
+    // Every invocation must read the maximum before reduceSum reuses scratch.
+    barrier();
+    float total=0.0;
+    for(uint i=lane;i<p.tokens;i+=128u) total+=exp(a[base+i]-peak);
+    float divisor=reduceSum(total);
+    for(uint i=lane;i<p.tokens;i+=128u) c[base+i]=checked(exp(a[base+i]-peak)/divisor);
+}
 void main() {
     if(p.op==3u) { storeRow(); return; }
     uint t=gl_WorkGroupID.x, h=gl_WorkGroupID.y, lane=gl_LocalInvocationID.x;
     if(h>=p.heads) return;
+    if(p.op==6u) { softmaxRow(h,lane); return; }
     uint off=(h/(p.heads/p.kvHeads))*p.dim;
-    if(p.op==4u && t<p.tokens) { // (tokens,heads,1), a=query. Apply softmax separately.
+    if(p.op==4u && t<p.tokens) { // (tokens,heads,1), a=query. Follow with op 6.
         float dotProduct=0.0;
         for(uint i=lane;i<p.dim;i+=128u) dotProduct+=a[h*p.dim+i]*decode(t,off+i,true);
         float score=reduceSum(dotProduct)*inversesqrt(float(p.dim));
