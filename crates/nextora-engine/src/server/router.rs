@@ -206,6 +206,7 @@ impl Phase {
 struct Entry {
     phase: Phase,
     model: Option<Arc<ServedModel>>,
+    unload_pending: bool,
     active_leases: usize,
     waiters: usize,
     loads: u64,
@@ -224,6 +225,7 @@ impl Entry {
         Self {
             phase: Phase::Unloaded,
             model: None,
+            unload_pending: false,
             active_leases: 0,
             waiters: 0,
             loads: 0,
@@ -237,6 +239,18 @@ impl Entry {
             reservation_admitted: false,
             progress: LoadProgress::default(),
         }
+    }
+
+    fn accepts_requests(&self) -> bool {
+        self.phase == Phase::Ready && !self.unload_pending
+    }
+
+    fn busy_for_unload(&self) -> bool {
+        self.phase.loading()
+            || self.phase == Phase::Evicting
+            || self.waiters > 0
+            || self.active_leases > 0
+            || self.model.as_ref().is_some_and(|m| Arc::strong_count(m) != 1)
     }
 }
 
@@ -591,7 +605,7 @@ impl Router {
     }
 
     pub(super) fn ready(&self, id: &str) -> bool {
-        self.state.lock().unwrap().entries.get(id).is_some_and(|e| e.phase == Phase::Ready)
+        self.state.lock().unwrap().entries.get(id).is_some_and(Entry::accepts_requests)
     }
 
     pub(super) fn acquire(
@@ -653,11 +667,16 @@ impl Router {
                     state
                         .entries
                         .get(id)
-                        .is_some_and(|e| e.phase == Phase::Ready)
+                        .is_some_and(Entry::accepts_requests)
                 },
             )?;
             let descriptor = &self.descriptors[&id];
             let entry = state.entries.get_mut(&id).expect("known model");
+            // Only stop new work. Clients already in the per-model queue
+            // keep their tickets and complete through the loop below.
+            if entry.unload_pending {
+                return Err(RouterError::new(409, "model is draining for unload"));
+            }
             let cold = entry.phase != Phase::Ready;
             if entry.phase == Phase::Ready
                 && (!need_slot
@@ -927,7 +946,7 @@ impl Router {
             .iter()
             .filter(|(id, entry)| {
                 let owners = entry.model.as_ref().map(Arc::strong_count).unwrap_or(0);
-                eviction_eligible(
+                !entry.unload_pending && eviction_eligible(
                     entry.phase,
                     self.descriptors[*id].pinned,
                     entry.active_leases,
@@ -990,43 +1009,70 @@ impl Router {
         Ok(json!({"model":id,"loaded":true,"route":route,"router":self.snapshot()}))
     }
 
-    pub(super) fn unload(&self, id: &str) -> Routed<Value> {
-        let model = {
+    pub(super) fn unload(&self, id: &str, stream: &TcpStream, wait: Duration) -> Routed<Value> {
+        // A single monotonic budget includes all wakeups. The socket check
+        // runs outside the registry mutex. Polling also catches an Arc that
+        // drops just after the last lease's notification.
+        let deadline = Instant::now() + wait;
+        let mut waiting = false;
+        let model = loop {
+            let cancelled = !wait.is_zero() && disconnected(stream);
             let mut state = self.state.lock().unwrap();
+            // An abandoned loader marks its entry unloaded just before it
+            // drops the mapped source and releases the shared loader slot.
+            let loading = state.loading.as_deref() == Some(id);
             let Some(entry) = state.entries.get_mut(id) else {
                 return Err(RouterError::new(
                     404,
                     "unload requires an exact registered model ID",
                 ));
             };
-            if entry.phase.loading()
-                || entry.phase == Phase::Evicting
-                || entry.waiters > 0
-                || entry.active_leases > 0
-                || entry
-                    .model
-                    .as_ref()
-                    .is_some_and(|m| Arc::strong_count(m) != 1)
-            {
-                return Err(RouterError::new(
-                    409,
-                    "model has an active load, request, preparation or waiting client",
-                ));
+            if entry.unload_pending && !waiting {
+                return Err(RouterError::new(409, "model already has a pending unload"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if cancelled || (!wait.is_zero() && remaining.is_zero()) {
+                entry.unload_pending = false;
+                self.changed.notify_all();
+                return Err(if cancelled {
+                    RouterError::new(499, "client disconnected")
+                } else {
+                    RouterError::new(504, "model unload waiting deadline exceeded")
+                });
+            }
+            if loading || entry.busy_for_unload() {
+                if wait.is_zero() {
+                    return Err(RouterError::new(
+                        409,
+                        "model has an active load, request, preparation or waiting client",
+                    ));
+                }
+                waiting = true;
+                entry.unload_pending = true;
+                drop(self.changed.wait_timeout(state, remaining.min(POLL_INTERVAL)).unwrap());
+                continue;
             }
             if let Some(model) = entry.model.take() {
                 // An explicit administrative unload may override pinned retention.
+                // For waiting calls keep new requests out through resource release.
+                entry.unload_pending = !wait.is_zero();
                 entry.phase = Phase::Evicting;
-                Some(model)
+                break Some(model);
             } else {
+                entry.unload_pending = false;
                 entry.phase = Phase::Unloaded;
                 entry.last_error = None;
                 entry.retry_at = None;
                 entry.progress.finish("idle", "Model unloaded");
-                None
+                break None;
             }
         };
         if let Some(model) = model {
             self.finish_eviction(id.to_owned(), model);
+            if !wait.is_zero() {
+                self.state.lock().unwrap().entries.get_mut(id)
+                    .expect("immutable model entry").unload_pending = false;
+            }
         }
         self.changed.notify_all();
         Ok(json!({"model":id,"loaded":false,"router":self.snapshot()}))
@@ -1049,6 +1095,7 @@ impl Router {
             json!({"id":id,"state":entry.phase.name(),"loads":entry.loads,
                 "load_attempts":entry.load_attempts,"coalesced_waiters":entry.coalesced_waiters,
                 "waiters":entry.waiters,"active_leases":entry.active_leases,
+                "unload_pending":entry.unload_pending,
                 "pinned":descriptor.pinned,"backend":descriptor.args.backend.selected().ok(),"ctx":descriptor.args.ctx,
                 "max_tokens":descriptor.args.max_tokens,"parallel":descriptor.args.parallel,
                 "host_reservation_bytes":if entry.reservation_admitted {entry.host_reservation_bytes} else {0},
@@ -1238,6 +1285,85 @@ mod tests {
         state.remove_waiter(2);
         assert_eq!(state.waiter_bytes, 0);
         assert!(state.waiting.is_empty());
+    }
+
+    #[test]
+    fn router_unload_waits_for_existing_leases_and_releases_reservations() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Options {
+            #[command(flatten)]
+            args: ServeArgs,
+        }
+        const ID: &str = "tiny-qwen3.gguf";
+        const LIMIT: Duration = Duration::from_secs(10);
+        let args = Options::parse_from(["nextora", "--backend", "cpu", "--ctx", "32",
+            "--ram-margin-mib", "0", "--expert-ram-mib", "0"]).args;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let file = std::env::temp_dir().join(format!("nextora-unload-{}-{}.json",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let config = json!({"version":1,"ram_budget_mib":1024,
+            "models":[{"id":ID,"parallel":1,"pinned":true}],"aliases":{"auto":[ID]}});
+        File::create_new(&file).unwrap().write_all(config.to_string().as_bytes()).unwrap();
+        let router = Router::from_file(&file, &fixtures, &args);
+        std::fs::remove_file(file).unwrap();
+        let router = router.unwrap();
+        let socket_pair = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        let wait_until = |predicate: fn(&Entry) -> bool| {
+            let until = Instant::now() + LIMIT;
+            while !predicate(&router.state.lock().unwrap().entries[ID]) {
+                assert!(Instant::now() < until, "router state transition timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (_client, socket) = socket_pair();
+        let first = router.acquire(ID, &socket, Instant::now() + LIMIT, 0).unwrap();
+        assert_eq!(router.unload("auto", &socket, LIMIT).unwrap_err().status, 404);
+        assert_eq!(router.unload(ID, &socket, Duration::ZERO).unwrap_err().status, 409);
+        assert_eq!(router.unload(ID, &socket, Duration::from_millis(5)).unwrap_err().status, 504);
+        assert!(router.ready(ID));
+
+        // A dropped management connection cancels only the unload.
+        std::thread::scope(|scope| {
+            let (cancel, admin) = socket_pair();
+            let router = &router;
+            let cancelled = scope.spawn(move || router.unload(ID, &admin, LIMIT));
+            wait_until(|entry| entry.unload_pending);
+            assert_eq!(router.unload(ID, &socket, LIMIT).unwrap_err().status, 409);
+            drop(cancel);
+            assert_eq!(cancelled.join().unwrap().unwrap_err().status, 499);
+            assert!(router.ready(ID));
+        });
+
+        std::thread::scope(|scope| {
+            let (_queued_client, queued) = socket_pair();
+            let (_admin_client, admin) = socket_pair();
+            let router = &router;
+            let prior = scope.spawn(move || router.acquire(ID, &queued, Instant::now() + LIMIT, 8));
+            wait_until(|entry| entry.waiters == 1);
+            let unload = scope.spawn(move || router.unload(ID, &admin, LIMIT));
+            wait_until(|entry| entry.unload_pending);
+            assert!(!router.ready(ID));
+            assert_eq!(router.preload(ID, &socket, Instant::now() + LIMIT).unwrap_err().status, 409);
+            drop(first);
+            let second = prior.join().unwrap().unwrap();
+            assert!(!unload.is_finished());
+            let preparing = Arc::clone(&second.model);
+            drop(second);
+            assert!(router.state.lock().unwrap().entries[ID].busy_for_unload());
+            drop(preparing);
+            let response = unload.join().unwrap().unwrap();
+            assert_eq!(response["router"]["memory"]["host_reserved_bytes"], 0);
+            assert_eq!(response["router"]["models"][0]["state"], "unloaded");
+            assert_eq!(response["router"]["models"][0]["unload_pending"], false);
+            assert_eq!(response["router"]["waiter_bytes"], 0);
+            assert_eq!(response["router"]["evictions"], 1);
+        });
+        assert_eq!(router.unload(ID, &socket, LIMIT).unwrap()["router"]["evictions"], 1);
     }
 
     #[test]
